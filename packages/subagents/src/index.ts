@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type Outcome, type Profile, type RunError, runChild } from "./transport.js";
+import {
+  type Outcome,
+  type Profile,
+  type RunError,
+  type RunErrorCode,
+  runChild,
+} from "./transport.js";
 
 export type ChildRecord = {
   id: string;
@@ -18,7 +24,7 @@ export type ForegroundConfig = {
   childSlots?: number;
   timeoutMs?: number;
 };
-const error = (code: string, message: string): RunError => ({ code, message });
+const error = (code: RunErrorCode, message: string): RunError => ({ code, message });
 const defaultConfig = (): ForegroundConfig => ({
   profiles: { coding: { cwd: process.cwd() } },
   childSlots: 4,
@@ -50,6 +56,10 @@ export function createSubagentsExtension(config: ForegroundConfig) {
           thinking: Type.Optional(Type.String()),
           maxTurns: Type.Optional(Type.Number()),
           timeoutMs: Type.Optional(Type.Number()),
+          executable: Type.Optional(Type.String()),
+          cliPath: Type.Optional(Type.String()),
+          cwd: Type.Optional(Type.String()),
+          tools: Type.Optional(Type.Unknown()),
         },
         { additionalProperties: false },
       ),
@@ -68,7 +78,11 @@ export function createSubagentsExtension(config: ForegroundConfig) {
           params.model !== undefined ||
           params.thinking !== undefined ||
           params.maxTurns !== undefined ||
-          params.timeoutMs !== undefined
+          params.timeoutMs !== undefined ||
+          params.executable !== undefined ||
+          params.cliPath !== undefined ||
+          params.cwd !== undefined ||
+          params.tools !== undefined
         )
           return reply(
             undefined,

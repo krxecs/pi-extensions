@@ -3,7 +3,26 @@ import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type RunError = { code: string; message: string };
+export type RunErrorCode =
+  | "invalid_request"
+  | "unsupported_version"
+  | "unsupported_method"
+  | "unsupported_capability"
+  | "unknown_run"
+  | "unauthorized"
+  | "invalid_state"
+  | "capacity_exceeded"
+  | "capacity_wait_expired"
+  | "deadline_exceeded"
+  | "ui_blocked"
+  | "startup_failed"
+  | "transport_lost"
+  | "lease_conflict"
+  | "result_invalid"
+  | "result_unavailable"
+  | "planner_failed"
+  | "internal_error";
+export type RunError = { code: RunErrorCode; message: string; details?: Record<string, unknown> };
 export type Outcome = { kind: "observed" | "uncertain"; result?: string; error?: RunError };
 export type Progress = { phase: string; text?: string };
 export type Profile = {
@@ -81,6 +100,7 @@ export async function runChild(
   let terminal = false;
   let response: "state" | "prompt" | undefined;
   let settled = false;
+  let handled = false;
   let assistant: Record<string, unknown> | undefined;
   let toolError: string | undefined;
   let text = "";
@@ -100,7 +120,7 @@ export async function runChild(
   const completion = new Promise<void>((resolve) => {
     done = resolve;
   });
-  const fail = (code: string, message: string) => {
+  const fail = (code: RunErrorCode, message: string) => {
     if (!terminal) {
       failure = { code, message: message.slice(0, 512) };
       terminal = true;
@@ -168,9 +188,22 @@ export async function runChild(
         }
         issue("prompt", { message: prompt });
       } else {
-        if (!object(record.data) || record.data.disposition !== "started") {
-          if (object(record.data) && record.data.disposition === "handled") dispatched = false;
-          fail("invalid_request", "Prompt was not started");
+        if (!object(record.data) || typeof record.data.disposition !== "string") {
+          fail("transport_lost", "Invalid prompt disposition");
+          return;
+        }
+        if (record.data.disposition === "handled") {
+          handled = true;
+          // Drain any final evidence before classifying a handled command.
+          if (settled) finishAfterSettlement();
+          else {
+            closing = true;
+            child.stdin.end();
+          }
+          return;
+        }
+        if (record.data.disposition !== "started") {
+          fail("transport_lost", "Unknown prompt disposition");
           return;
         }
         progress("running");
@@ -226,20 +259,21 @@ export async function runChild(
     send({ id: requestId, type: command, ...data });
   };
   child.stdout.on("data", (chunk: Buffer) => {
-    if (terminal) return;
-    buffer = Buffer.concat([buffer, chunk]);
-    if (buffer.length > maxRecord && !buffer.includes(10)) {
-      fail("transport_lost", "RPC record too large");
-      return;
-    }
-    let newline = buffer.indexOf(10);
-    while (newline >= 0 && !terminal) {
-      const bytes = buffer.subarray(0, newline);
-      buffer = buffer.subarray(newline + 1);
-      if (bytes.length > maxRecord) {
+    let offset = 0;
+    while (offset < chunk.length && !terminal) {
+      const newline = chunk.indexOf(10, offset);
+      const end = newline < 0 ? chunk.length : newline;
+      const segment = chunk.subarray(offset, end);
+      if (buffer.length + segment.length > maxRecord) {
         fail("transport_lost", "RPC record too large");
         break;
       }
+      if (newline < 0) {
+        buffer = buffer.length ? Buffer.concat([buffer, segment]) : Buffer.from(segment);
+        break;
+      }
+      const bytes = buffer.length ? Buffer.concat([buffer, segment]) : segment;
+      buffer = Buffer.alloc(0);
       try {
         const line = new TextDecoder("utf-8", { fatal: true }).decode(
           bytes.subarray(0, bytes.at(-1) === 13 ? -1 : undefined),
@@ -248,11 +282,11 @@ export async function runChild(
       } catch {
         fail("transport_lost", "Malformed RPC JSONL");
       }
-      newline = buffer.indexOf(10);
+      offset = newline + 1;
     }
   });
   child.stdout.on("end", () => {
-    if (!terminal && (buffer.length || !settled || response))
+    if (!terminal && (buffer.length || response || (!settled && !handled)))
       fail("transport_lost", buffer.length ? "Truncated RPC JSONL" : "RPC stdout ended");
   });
   child.stdout.on("error", () => fail("transport_lost", "RPC stdout failed"));
@@ -264,8 +298,10 @@ export async function runChild(
   });
   child.on("close", () => {
     if (terminal) return;
-    if (!settled || response || buffer.length)
+    if (response || buffer.length || (!settled && !handled))
       fail("transport_lost", "RPC child exited before complete settlement");
+    else if (handled && !settled)
+      fail("result_unavailable", "Prompt was handled without an observable final assistant");
     else {
       terminal = true;
       done();
