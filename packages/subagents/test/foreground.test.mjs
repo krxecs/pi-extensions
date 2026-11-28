@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -15,7 +16,7 @@ async function project(status = 200) {
   let requests = 0;
   const server = createServer((_request, response) => {
     requests++;
-    if (status !== 200 && status !== "tool_error") {
+    if (status !== 200 && status !== "tool_error" && status !== "invalid_override") {
       response.writeHead(status);
       response.end("provider failure");
       return;
@@ -30,7 +31,20 @@ async function project(status = 200) {
         { index: 0, delta: { role: "assistant", content: "FOREGROUND_OK" }, finish_reason: null },
       ],
     };
-    if (status === "tool_error" && requests === 1) {
+    if (status === "invalid_override" && requests === 1) {
+      const overrides = [
+        { executable: "/other/pi" },
+        { cwd: "/other/project" },
+        { tools: ["bash"] },
+        { tools: { allow: ["bash"] } },
+      ];
+      response.write(
+        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", tool_calls: overrides.map((override, index) => ({ index, id: `invalid-${index}`, type: "function", function: { name: "subagent", arguments: JSON.stringify({ profile: "invalid", prompt: "Never run", ...override }) } })) }, finish_reason: null }] })}\n\n`,
+      );
+      response.write(
+        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+      );
+    } else if (status === "tool_error" && requests === 1) {
       response.write(
         `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call-harmless", type: "function", function: { name: "bash", arguments: '{"command":"exit 7"}' } }] }, finish_reason: null }] })}\n\n`,
       );
@@ -149,6 +163,79 @@ for (const [status, expected] of [
     }
   });
 }
+
+test("real Pi rejects executable, cwd and tool overrides before calling subagent", {
+  timeout: 30000,
+}, async () => {
+  const fixture = await project("invalid_override");
+  const child = spawn(
+    process.execPath,
+    [
+      realCli,
+      "--mode",
+      "rpc",
+      "--no-session",
+      "--no-extensions",
+      "--extension",
+      fileURLToPath(new URL("../src/index.ts", import.meta.url)),
+      "--no-mcp",
+      ...args,
+    ],
+    {
+      cwd: fixture.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: fixture.agentDir },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  try {
+    const records = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Pi did not settle")), 20000);
+      let pending = "";
+      const events = [];
+      child.once("error", reject);
+      child.once("close", (code) => reject(new Error(`Pi exited before settlement: ${code}`)));
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        pending += chunk;
+        while (pending.includes("\n")) {
+          const newline = pending.indexOf("\n");
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          events.push(JSON.parse(line));
+          if (events.at(-1).type === "agent_settled") {
+            clearTimeout(timer);
+            resolve(events);
+          }
+        }
+      });
+      child.stdin.write(
+        `${JSON.stringify({ id: "prompt-1", type: "prompt", message: "Use the provided tools." })}\n`,
+      );
+    });
+    const errors = records.filter(
+      (event) => event.type === "message_end" && event.message?.role === "toolResult",
+    );
+    assert.equal(errors.length, 4);
+    for (const event of errors) {
+      assert.equal(event.message.isError, true);
+      assert.match(event.message.toolCallId, /^invalid-[0-3]$/);
+      const field = ["executable", "cwd", "tools", "tools"][
+        Number(event.message.toolCallId.at(-1))
+      ];
+      const message = JSON.stringify(event.message.content);
+      assert.match(message, /invalid|additional|unexpected|schema/i);
+      assert.match(message, new RegExp(field, "i"));
+      assert.doesNotMatch(message, /Unknown profile/);
+    }
+    assert.equal(fixture.requests, 2);
+  } finally {
+    child.stdin.end();
+    child.kill("SIGTERM");
+    await closed;
+    await fixture.close();
+  }
+});
 
 test("unsupported overrides and capacity reject before a second process starts", {
   timeout: 30000,
