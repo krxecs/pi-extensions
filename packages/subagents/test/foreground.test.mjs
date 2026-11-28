@@ -1,0 +1,525 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { Value } from "typebox/value";
+import { createSubagentsExtension } from "../dist/index.mjs";
+
+async function project(status = 200) {
+  const directory = await mkdtemp(path.join(tmpdir(), "subagents-"));
+  const agentDir = path.join(directory, "agent");
+  await mkdir(agentDir);
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests++;
+    if (status !== 200 && status !== "tool_error" && status !== "invalid_override") {
+      response.writeHead(status);
+      response.end("provider failure");
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const chunk = {
+      id: "fixture",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "smoke-model",
+      choices: [
+        { index: 0, delta: { role: "assistant", content: "FOREGROUND_OK" }, finish_reason: null },
+      ],
+    };
+    if (status === "invalid_override" && requests === 1) {
+      const overrides = [
+        { executable: "/other/pi" },
+        { cwd: "/other/project" },
+        { tools: ["bash"] },
+        { tools: { allow: ["bash"] } },
+      ];
+      response.write(
+        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", tool_calls: overrides.map((override, index) => ({ index, id: `invalid-${index}`, type: "function", function: { name: "subagent", arguments: JSON.stringify({ profile: "invalid", prompt: "Never run", ...override }) } })) }, finish_reason: null }] })}\n\n`,
+      );
+      response.write(
+        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+      );
+    } else if (status === "tool_error" && requests === 1) {
+      response.write(
+        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call-harmless", type: "function", function: { name: "bash", arguments: '{"command":"exit 7"}' } }] }, finish_reason: null }] })}\n\n`,
+      );
+      response.write(
+        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+      );
+    } else {
+      response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      response.write(
+        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+      );
+    }
+    response.end("data: [DONE]\n\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await writeFile(
+    path.join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        smoke: {
+          baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+          api: "openai-completions",
+          apiKey: "test-only",
+          models: [{ id: "smoke-model", contextWindow: 8192, maxTokens: 128 }],
+        },
+      },
+    }),
+  );
+  return {
+    directory,
+    agentDir,
+    get requests() {
+      return requests;
+    },
+    async close() {
+      await new Promise((resolve) => server.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    },
+  };
+}
+function harness(profile, config = {}) {
+  const events = [];
+  let tool;
+  createSubagentsExtension({ profiles: { coding: profile }, ...config })({
+    registerTool(value) {
+      tool = value;
+    },
+    events: {
+      emit(channel, value) {
+        events.push({ channel, value });
+      },
+    },
+  });
+  return {
+    events,
+    get parameters() {
+      return tool.parameters;
+    },
+    run(
+      params = { profile: "coding", prompt: "Reply FOREGROUND_OK without tools." },
+      signal = new AbortController().signal,
+    ) {
+      return tool.execute("call-1", params, signal, undefined, {
+        sessionManager: { getSessionId: () => "parent-1" },
+      });
+    },
+  };
+}
+const args = ["--provider", "smoke", "--model", "smoke-model"];
+const realCli = path.join(
+  path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"))),
+  "cli.js",
+);
+async function scriptedHost(script, config) {
+  const directory = await mkdtemp(path.join(tmpdir(), "rpc-fault-"));
+  const cliPath = path.join(directory, "cli.cjs");
+  await writeFile(cliPath, script);
+  return {
+    host: harness({ cwd: directory, cliPath }, config),
+    close: () => rm(directory, { recursive: true, force: true }),
+  };
+}
+
+for (const [status, expected] of [
+  [200, "completed"],
+  [400, "failed"],
+  ["tool_error", "failed"],
+]) {
+  test(`real Pi foreground ${status} needs settlement and final assistant`, {
+    timeout: 30000,
+  }, async () => {
+    const fixture = await project(status);
+    try {
+      const host = harness({
+        cwd: fixture.directory,
+        env: { ...process.env, PI_CODING_AGENT_DIR: fixture.agentDir },
+        args,
+      });
+      const result = await host.run();
+      assert.equal(result.details.status, expected);
+      assert.equal(result.details.parentSessionId, "parent-1");
+      assert.equal(result.details.outcome.kind, "observed");
+      assert.equal(
+        result.details.outcome.error?.code,
+        expected === "failed" ? "result_invalid" : undefined,
+      );
+      if (expected === "completed") assert.equal(result.details.outcome.result, "FOREGROUND_OK");
+      if (status === "tool_error") assert.equal(fixture.requests, 2);
+      assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
+      assert.deepEqual(
+        host.events.map(({ value }) => value.sequence),
+        host.events.map((_, index) => index + 1),
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+}
+
+test("real Pi rejects executable, cwd and tool overrides before calling subagent", {
+  timeout: 30000,
+}, async () => {
+  const fixture = await project("invalid_override");
+  const child = spawn(
+    process.execPath,
+    [
+      realCli,
+      "--mode",
+      "rpc",
+      "--no-session",
+      "--no-extensions",
+      "--extension",
+      fileURLToPath(new URL("../src/index.ts", import.meta.url)),
+      "--no-mcp",
+      ...args,
+    ],
+    {
+      cwd: fixture.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: fixture.agentDir },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  try {
+    const records = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Pi did not settle")), 20000);
+      let pending = "";
+      const events = [];
+      child.once("error", reject);
+      child.once("close", (code) => reject(new Error(`Pi exited before settlement: ${code}`)));
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        pending += chunk;
+        while (pending.includes("\n")) {
+          const newline = pending.indexOf("\n");
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          events.push(JSON.parse(line));
+          if (events.at(-1).type === "agent_settled") {
+            clearTimeout(timer);
+            resolve(events);
+          }
+        }
+      });
+      child.stdin.write(
+        `${JSON.stringify({ id: "prompt-1", type: "prompt", message: "Use the provided tools." })}\n`,
+      );
+    });
+    const errors = records.filter(
+      (event) => event.type === "message_end" && event.message?.role === "toolResult",
+    );
+    assert.equal(errors.length, 4);
+    for (const event of errors) {
+      assert.equal(event.message.isError, true);
+      assert.match(event.message.toolCallId, /^invalid-[0-3]$/);
+      const field = ["executable", "cwd", "tools", "tools"][
+        Number(event.message.toolCallId.at(-1))
+      ];
+      const message = JSON.stringify(event.message.content);
+      assert.match(message, /invalid|additional|unexpected|schema/i);
+      assert.match(message, new RegExp(field, "i"));
+      assert.doesNotMatch(message, /Unknown profile/);
+    }
+    assert.equal(fixture.requests, 2);
+  } finally {
+    child.stdin.end();
+    child.kill("SIGTERM");
+    await closed;
+    await fixture.close();
+  }
+});
+
+test("unsupported overrides and capacity reject before a second process starts", {
+  timeout: 30000,
+}, async () => {
+  const fixture = await project();
+  try {
+    const host = harness(
+      {
+        cwd: fixture.directory,
+        env: { ...process.env, PI_CODING_AGENT_DIR: fixture.agentDir },
+        args,
+      },
+      { childSlots: 1 },
+    );
+    const base = { profile: "coding", prompt: "x" };
+    for (const override of [
+      { model: "other" },
+      { thinking: "high" },
+      { maxTurns: 2 },
+      { timeoutMs: 100 },
+    ]) {
+      const params = { ...base, ...override };
+      assert.equal(Value.Check(host.parameters, params), true, JSON.stringify(override));
+      const result = await host.run(params);
+      assert.equal(result.details.error.code, "unsupported_capability");
+      assert.equal(result.isError, true);
+    }
+    for (const unsupported of [
+      { executable: "/other/pi" },
+      { cliPath: "/other/pi" },
+      { cwd: fixture.directory },
+      { tools: ["bash"] },
+      { tools: { allow: ["bash"], deny: [] } },
+      { arbitrary: true },
+    ]) {
+      assert.equal(Value.Check(host.parameters, { ...base, ...unsupported }), false);
+    }
+    const first = host.run();
+    assert.equal((await host.run()).details.error.code, "capacity_exceeded");
+    await first;
+  } finally {
+    await fixture.close();
+  }
+});
+
+for (const [name, script, expectedKind, expectedCode] of [
+  [
+    "handled prompt may have executed",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:r.type==='prompt'?{disposition:'handled'}:{}})+'\\n'); });`,
+    "uncertain",
+    "result_unavailable",
+  ],
+  [
+    "handled prompt after final settlement preserves success",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:{}})+'\\n'); else {for(const record of [{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}},{type:'agent_settled'},{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'handled'}}]) process.stdout.write(JSON.stringify(record)+'\\n');} });`,
+    "observed",
+    null,
+  ],
+  [
+    "handled prompt before final settlement preserves failure",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:{}})+'\\n'); else {for(const record of [{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'handled'}},{type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'failure',content:[]}},{type:'agent_settled'}]) process.stdout.write(JSON.stringify(record)+'\\n');} });`,
+    "observed",
+    "result_invalid",
+  ],
+  [
+    "unknown prompt disposition loses transport certainty",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:r.type==='prompt'?{disposition:'future'}:{}})+'\\n'); });`,
+    "uncertain",
+    "transport_lost",
+  ],
+  [
+    "malformed stream after dispatch",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); else process.stdout.write('{bad\\n'); });`,
+    "uncertain",
+    "transport_lost",
+  ],
+  [
+    "truncated stream after dispatch",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); else {process.stdout.write('{');process.exit(1)} });`,
+    "uncertain",
+    "transport_lost",
+  ],
+  [
+    "stdin failure after state response",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') { process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); process.stdin.destroy(); } });`,
+    "uncertain",
+    "transport_lost",
+  ],
+  [
+    "exit during state command",
+    `process.stdin.once('data', () => process.exit(1));`,
+    "observed",
+    "transport_lost",
+  ],
+  [
+    "exit while waiting for settlement",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); else {process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}})+'\\n');setTimeout(()=>process.exit(1),50)} });`,
+    "uncertain",
+    "transport_lost",
+  ],
+  [
+    "wrong command in correlated response",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'prompt',success:true,data:{}})+'\\n'); });`,
+    "observed",
+    "transport_lost",
+  ],
+  [
+    "rejected prompt is not dispatched",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString());process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:r.type==='get_state',data:{},error:'rejected'})+'\\n'); });`,
+    "observed",
+    "invalid_request",
+  ],
+  [
+    "final tool error delivered after settlement",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); else { for(const event of [{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}},{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}},{type:'agent_settled'},{type:'message_end',message:{role:'toolResult',isError:true,content:[]}}]) process.stdout.write(JSON.stringify(event)+'\\n'); } });`,
+    "observed",
+    "result_invalid",
+  ],
+  [
+    "unrecognized RPC event",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); else process.stdout.write(JSON.stringify({type:'future_event'})+'\\n'); });`,
+    "uncertain",
+    "transport_lost",
+  ],
+  [
+    "unrecognized UI request",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); else process.stdout.write(JSON.stringify({type:'extension_ui_request',id:'ui-1',method:'future_dialog'})+'\\n'); });`,
+    "uncertain",
+    "ui_blocked",
+  ],
+  [
+    "settlement before prompt response",
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if(r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'get_state',success:true,data:{}})+'\\n'); else { process.stdout.write(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}})+'\\n');process.stdout.write(JSON.stringify({type:'agent_settled'})+'\\n');process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}})+'\\n'); } });`,
+    "observed",
+    null,
+  ],
+]) {
+  test(`supervised child: ${name}`, { timeout: 10000 }, async () => {
+    const fixture = await scriptedHost(script);
+    try {
+      const result = await fixture.host.run();
+      assert.equal(result.details.outcome.kind, expectedKind);
+      assert.equal(result.details.outcome.error?.code ?? null, expectedCode);
+      if (expectedKind === "observed" && expectedCode === null)
+        assert.equal(result.details.outcome.result, "OK");
+      assert.equal(
+        fixture.host.events.filter(({ channel }) => channel.endsWith(":terminal")).length,
+        1,
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+}
+
+test("many short JSONL records are parsed without an aggregate record limit", {
+  timeout: 10000,
+}, async () => {
+  const fixture = await scriptedHost(
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); if (r.type==='get_state') process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:{}})+'\\n'); else { const records=[{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}},...Array.from({length:50000},()=>({type:'agent_end'})),{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}},{type:'agent_settled'}]; process.stdout.write(records.map(x=>JSON.stringify(x)).join('\\n')+'\\n'); } });`,
+  );
+  try {
+    const result = await fixture.host.run();
+    assert.equal(result.details.outcome.kind, "observed");
+    assert.equal(result.details.outcome.result, "OK");
+    assert.equal(
+      fixture.host.events.filter(({ channel }) => channel.endsWith(":update")).length <= 65,
+      true,
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("real Pi CLI startup failure reports one observed terminal", { timeout: 10000 }, async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "rpc-startup-"));
+  try {
+    const host = harness({ cwd: path.join(directory, "missing"), cliPath: realCli });
+    const result = await host.run();
+    assert.equal(result.details.status, "failed");
+    assert.equal(result.details.outcome.kind, "observed");
+    assert.equal(result.details.outcome.error.code, "startup_failed");
+    assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+for (const method of ["confirm", "select", "input", "editor"]) {
+  test(`real Pi unattended ${method} is cancelled without hanging`, {
+    timeout: 15000,
+  }, async () => {
+    const fixture = await project();
+    try {
+      const extension = path.join(fixture.directory, "ui.mjs");
+      await writeFile(
+        extension,
+        `export default function(pi) { pi.registerCommand('ask', { description: 'Ask', handler: async (_args, ctx) => { await ctx.ui.${method}('Approve?', ${method === "select" ? "['yes','no']" : "'Never approve unattended'"}); } }); }`,
+      );
+      const host = harness({
+        cwd: fixture.directory,
+        env: { ...process.env, PI_CODING_AGENT_DIR: fixture.agentDir },
+        args: ["--extension", extension, ...args],
+      });
+      const result = await host.run({ profile: "coding", prompt: "/ask" });
+      assert.equal(result.details.status, "failed");
+      assert.equal(result.details.outcome.error.code, "ui_blocked");
+      assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
+    } finally {
+      await fixture.close();
+    }
+  });
+}
+
+test("deadline after prompt dispatch is uncertain and child is reaped", {
+  timeout: 10000,
+}, async () => {
+  const fixture = await scriptedHost(
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString());process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:r.type==='prompt'?{disposition:'started'}:{}})+'\\n'); });`,
+    { timeoutMs: 200 },
+  );
+  try {
+    const result = await fixture.host.run();
+    assert.equal(result.details.outcome.kind, "uncertain");
+    assert.equal(result.details.outcome.error.code, "deadline_exceeded");
+  } finally {
+    await fixture.close();
+  }
+});
+
+for (const fault of ["crash", "malformed", "truncated", "stdout_loss", "pending", "stdin_loss"]) {
+  test(`real Pi RPC process: ${fault} cannot succeed`, {
+    timeout: 15000,
+  }, async () => {
+    const fixture = await project();
+    try {
+      const wrapper = path.join(fixture.directory, "fault.cjs");
+      await writeFile(
+        wrapper,
+        `
+        const {spawn} = require('node:child_process');
+        const child = spawn(process.execPath, [${JSON.stringify(realCli)}, ...process.argv.slice(2)], {env: process.env, cwd: process.cwd(), stdio:['pipe','pipe','pipe']});
+        process.stdin.pipe(child.stdin);
+        if (${JSON.stringify(fault)} === 'pending') process.stdin.on('data', data => {
+          if (JSON.parse(data.toString()).type === 'get_state') child.kill('SIGKILL');
+        });
+        child.stderr.pipe(process.stderr);
+        child.on('close', code => process.exit(code ?? 1));
+        process.on('SIGTERM', () => child.kill('SIGTERM'));
+        let buffer = '';
+        child.stdout.on('data', chunk => {
+          buffer += chunk.toString('utf8');
+          let index;
+          while ((index = buffer.indexOf('\\n')) >= 0) {
+            const line = buffer.slice(0, index + 1);
+            buffer = buffer.slice(index + 1);
+            process.stdout.write(line);
+            const record = JSON.parse(line);
+            if (${JSON.stringify(fault)} === 'stdin_loss' && record.type === 'response' && record.command === 'get_state') {
+              process.stdin.destroy();
+              child.kill('SIGKILL');
+            }
+            if (record.type === 'response' && record.command === 'prompt' && record.success) {
+              if (${JSON.stringify(fault)} === 'malformed') process.stdout.write('{bad\\n');
+              if (${JSON.stringify(fault)} === 'truncated') process.stdout.write('{');
+              if (${JSON.stringify(fault)} === 'stdout_loss') process.stdout.end();
+              child.kill('SIGKILL');
+            }
+          }
+        });
+      `,
+      );
+      const host = harness({
+        cwd: fixture.directory,
+        cliPath: wrapper,
+        env: { ...process.env, PI_CODING_AGENT_DIR: fixture.agentDir },
+        args,
+      });
+      const result = await host.run();
+      assert.equal(result.details.outcome.kind, fault === "pending" ? "observed" : "uncertain");
+      assert.equal(result.details.outcome.error.code, "transport_lost");
+      assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
+    } finally {
+      await fixture.close();
+    }
+  });
+}

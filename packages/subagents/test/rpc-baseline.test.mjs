@@ -111,12 +111,14 @@ async function runProbeInProject(fixture, signal) {
   }
 }
 
-test("installed extension does not expose the feasibility probe as a Pi tool", () => {
+test("installed extension exposes the foreground subagent but not the feasibility probe", () => {
+  const tools = [];
   extension({
     registerTool(tool) {
-      assert.fail(`Unexpected public tool: ${tool.name}`);
+      tools.push(tool.name);
     },
   });
+  assert.deepEqual(tools, ["subagent"]);
 });
 
 test("pinned Pi 1.7.0 RPC child settles after a correlated prompt in a temporary project", {
