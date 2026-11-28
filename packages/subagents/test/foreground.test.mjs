@@ -169,11 +169,6 @@ test("unsupported overrides and capacity reject before a second process starts",
       { thinking: "high" },
       { maxTurns: 2 },
       { timeoutMs: 100 },
-      { executable: "/other/pi" },
-      { cliPath: "/other/pi" },
-      { cwd: fixture.directory },
-      { tools: ["bash"] },
-      { tools: { allow: ["bash"], deny: [] } },
     ]) {
       const params = { ...base, ...override };
       assert.equal(Value.Check(host.parameters, params), true, JSON.stringify(override));
@@ -181,7 +176,16 @@ test("unsupported overrides and capacity reject before a second process starts",
       assert.equal(result.details.error.code, "unsupported_capability");
       assert.equal(result.isError, true);
     }
-    assert.equal(Value.Check(host.parameters, { ...base, arbitrary: true }), false);
+    for (const unsupported of [
+      { executable: "/other/pi" },
+      { cliPath: "/other/pi" },
+      { cwd: fixture.directory },
+      { tools: ["bash"] },
+      { tools: { allow: ["bash"], deny: [] } },
+      { arbitrary: true },
+    ]) {
+      assert.equal(Value.Check(host.parameters, { ...base, ...unsupported }), false);
+    }
     const first = host.run();
     assert.equal((await host.run()).details.error.code, "capacity_exceeded");
     await first;

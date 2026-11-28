@@ -56,10 +56,6 @@ export function createSubagentsExtension(config: ForegroundConfig) {
           thinking: Type.Optional(Type.String()),
           maxTurns: Type.Optional(Type.Number()),
           timeoutMs: Type.Optional(Type.Number()),
-          executable: Type.Optional(Type.String()),
-          cliPath: Type.Optional(Type.String()),
-          cwd: Type.Optional(Type.String()),
-          tools: Type.Optional(Type.Unknown()),
         },
         { additionalProperties: false },
       ),
@@ -78,11 +74,7 @@ export function createSubagentsExtension(config: ForegroundConfig) {
           params.model !== undefined ||
           params.thinking !== undefined ||
           params.maxTurns !== undefined ||
-          params.timeoutMs !== undefined ||
-          params.executable !== undefined ||
-          params.cliPath !== undefined ||
-          params.cwd !== undefined ||
-          params.tools !== undefined
+          params.timeoutMs !== undefined
         )
           return reply(
             undefined,
