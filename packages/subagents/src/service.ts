@@ -122,9 +122,24 @@ export class RunService {
     }
     return runs;
   }
+  private isExpired(record: ChildRecord): boolean {
+    if (["starting", "running", "stopping"].includes(record.status)) return false;
+    const ttl = this.config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS;
+    return Date.parse(record.updatedAt) < Date.now() - ttl;
+  }
+  private purgeExpired(sessionId: string) {
+    const runs = this.session(sessionId);
+    for (const [id, run] of runs) {
+      if (this.isExpired(run.record)) runs.delete(id);
+    }
+  }
   private entry(sessionId: string, id: string): Running {
-    const run = this.session(sessionId).get(id);
-    if (!run) throw new RunFailure("unknown_run", "Unknown run in this parent session");
+    const runs = this.session(sessionId);
+    const run = runs.get(id);
+    if (!run || this.isExpired(run.record)) {
+      runs.delete(id);
+      throw new RunFailure("unknown_run", "Unknown run in this parent session");
+    }
     return run;
   }
   getRecord(sessionId: string, id: string): ChildRecord {
@@ -140,6 +155,7 @@ export class RunService {
     return "Pi RPC session restoration is not supported";
   }
   listAgents(sessionId: string): ChildRecord[] {
+    this.purgeExpired(sessionId);
     return [...this.session(sessionId).values()].reverse().map(({ record }) => ({ ...record }));
   }
   spawn(
@@ -239,9 +255,9 @@ export class RunService {
   async wait(sessionId: string, ids?: string[], timeoutMs = 30_000) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 3_600_000)
       throw new RunFailure("invalid_request", "Invalid wait timeout");
-    const selected = ids?.map((id) => this.entry(sessionId, id)) ?? [
-      ...this.session(sessionId).values(),
-    ];
+    const selected =
+      ids?.map((id) => this.entry(sessionId, id)) ??
+      this.listAgents(sessionId).map(({ id }) => this.entry(sessionId, id));
     if (
       selected.every(({ record }) => !["starting", "running", "stopping"].includes(record.status))
     )

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -108,6 +110,43 @@ function host(profile, config = {}, persistedEntries = []) {
   };
 }
 const args = ["--provider", "smoke", "--model", "smoke-model"];
+const processHostScript = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "session-host.mjs",
+);
+function startProcessHost(mode, cwd, sessionDir, agentDir, sessionFile = "-", runId = "-") {
+  const child = spawn(
+    process.execPath,
+    [processHostScript, mode, cwd, sessionDir, agentDir, sessionFile, runId],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const firstLine = new Promise((resolve, reject) => {
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      output += chunk;
+      const newline = output.indexOf("\n");
+      if (newline >= 0) resolve(JSON.parse(output.slice(0, newline)));
+    });
+    child.once("error", reject);
+    child.once("exit", (code, signal) =>
+      reject(
+        new Error(`Process host exited before reporting readiness (${code ?? signal}): ${stderr}`),
+      ),
+    );
+  });
+  return { child, firstLine, getStderr: () => stderr };
+}
+async function runProcessHost(...args) {
+  const processHost = startProcessHost(...args);
+  const result = await processHost.firstLine;
+  const [code, signal] = await once(processHost.child, "exit");
+  assert.equal(code, 0, `${signal ?? "process exited"}: ${processHost.getStderr()}`);
+  return result;
+}
 
 test("foreground waits for settlement at the maximum configured deadline", {
   timeout: 8000,
@@ -164,7 +203,51 @@ test("real Pi background child retains its outcome; wait timeout never cancels i
   }
 });
 
-test("restart restores an active real child as interrupted and refuses unsafe resume", {
+test("a separate Pi host process restores records and isolates a switched session", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture(5000);
+  const workspace = path.join(f.directory, "process-workspace");
+  const sessionDir = path.join(f.directory, "process-sessions");
+  await mkdir(workspace);
+  const parentProcess = startProcessHost("spawn", workspace, sessionDir, f.agentDir);
+  try {
+    const started = await parentProcess.firstLine;
+    const restored = await runProcessHost(
+      "restore",
+      workspace,
+      sessionDir,
+      f.agentDir,
+      started.sessionFile,
+      started.id,
+    );
+    assert.equal(restored.sessionId, started.sessionId);
+    assert.equal(restored.details.records[0].status, "interrupted");
+    assert.equal(restored.details.records[0].outcome.kind, "uncertain");
+    assert.equal(restored.resume.kind, "refused");
+    assert.match(restored.resume.reason, /Ephemeral RPC session cannot be restored/);
+
+    const isolated = await runProcessHost(
+      "isolate",
+      workspace,
+      sessionDir,
+      f.agentDir,
+      "-",
+      started.id,
+    );
+    assert.notEqual(isolated.sessionId, started.sessionId);
+    assert.equal(isolated.details.error.code, "unknown_run");
+  } finally {
+    if (parentProcess.child.exitCode === null && parentProcess.child.signalCode === null) {
+      const exited = once(parentProcess.child, "exit");
+      parentProcess.child.kill("SIGKILL");
+      await exited;
+    }
+    await f.close();
+  }
+});
+
+test("session file reopen restores an active child as interrupted and refuses unsafe resume", {
   timeout: 15000,
 }, async () => {
   const f = await fixture(5000);
@@ -281,6 +364,31 @@ test("restart restores an active real child as interrupted and refuses unsafe re
     assert.equal(
       (await expiredHost.bus("listAgents", {}, parentSessionId)).result.records.length,
       0,
+    );
+
+    parent.appendCustomEntry("pixt-subagents:child-record:v1", {
+      ...latestRecord,
+      id: "loaded-expiry",
+      updatedAt: new Date().toISOString(),
+    });
+    const loadedExpiryHost = host(
+      profile,
+      { directRecordTtlMs: 150 },
+      SessionManager.open(sessionFile),
+    );
+    assert.equal(
+      (await loadedExpiryHost.bus("listAgents", {}, parentSessionId)).result.records.length,
+      1,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(
+      (await loadedExpiryHost.bus("listAgents", {}, parentSessionId)).result.records.length,
+      0,
+    );
+    assert.equal(
+      (await loadedExpiryHost.bus("getRecord", { id: "loaded-expiry" }, parentSessionId)).error
+        .code,
+      "unknown_run",
     );
   } finally {
     await f.close();
