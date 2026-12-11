@@ -143,10 +143,22 @@ for (const [status, expected] of [
       );
       if (expected === "completed") expect(result.details.outcome.result).toBe("FOREGROUND_OK");
       if (status === "tool_error") expect(fixture.requests).toBe(2);
-      expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
-      expect(host.events.map(({ value }) => value.sequence)).toStrictEqual(
-        host.events.map((_, index) => index + 1),
+      const runEvents = host.events.filter(({ channel }) =>
+        channel.startsWith("multiagent:v1:run:"),
       );
+      expect(runEvents.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
+      expect(runEvents.map(({ value }) => value.sequence)).toStrictEqual(
+        runEvents.map((_, index) => index + 1),
+      );
+      if (status === 200)
+        expect(runEvents.some(({ value }) => value.phase === "assistant_delta")).toBe(true);
+      if (status === "tool_error") {
+        expect(
+          runEvents
+            .filter(({ value }) => value.phase.startsWith("tool_"))
+            .map(({ value }) => value.phase),
+        ).toEqual(["tool_start", "tool_update", "tool_end"]);
+      }
     } finally {
       await fixture.close();
     }
@@ -247,7 +259,7 @@ test("unsupported overrides and capacity reject before a second process starts",
       { timeoutMs: 100 },
     ]) {
       const params = { ...base, ...override };
-      expect(Value.Check(host.parameters, params), JSON.stringify(override)).toBe(true);
+      expect(Value.Check(host.parameters, params), JSON.stringify(override)).toBe(false);
       const result = await host.run(params);
       expect(result.details.error.code).toBe("unsupported_capability");
       expect(result.isError).toBe(true);

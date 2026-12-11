@@ -1,5 +1,84 @@
 # Pi RPC subagents
 
-Direct child records are stored as versioned custom entries in the invoking Pi session. On extension restart, an active or stopping record is restored as `interrupted` with an `uncertain` outcome. A child is never started again automatically. Resume is refused unless its original profile, workspace, and Pi RPC session can be restored; the current transport cannot restore the ephemeral RPC session, so it reports that limitation explicitly.
+## Model tools
+
+- `subagent({profile, prompt, description?, foreground?})` uses a trusted named profile. Foreground is the default and waits for settlement. `foreground: false` returns `{id, record}` on admission. `description` is an optional label, not a child prompt or a record field.
+- `get_subagent_result({id, timeoutMs?})` returns `{timedOut, records}`. It polls by default. A wait timeout does not abort the child or insert a message into the parent conversation.
+- `steer_subagent({id, message})` returns `{accepted: true}` when Pi RPC accepts a steer. Acceptance does not prove delivery.
+- `abort_subagent({id})` requests cancellation and returns `{accepted, record}`.
+
+The tools also accept the supported argument shapes from `@gotgenes/pi-subagents` 25.0.5:
+
+- `subagent({subagent_type, prompt, description, run_in_background?})` maps `subagent_type` to a configured profile. It does not load reference agent files or fall back to another profile.
+- `get_subagent_result({agent_id, wait?, timeout?})` polls by default. With `wait: true`, `timeout` is in seconds (0–3,600), or omit it to wait until settlement. Parent interruption ends the wait without stopping the child.
+- `steer_subagent({agent_id, message})` uses the same steer operation.
+
+Use one argument shape per call. The schemas reject unsupported options such as `inherit_context`, `max_turns`, `resume`, and `verbose`. Profiles set the workspace and tool configuration; there are no per-call tool, workspace, model, thinking, turn, or child deadline overrides.
+
+## Import and shared service
+
+Change imports of `getSubagentsService` to `@pixt/subagents`. An unchanged import of `@gotgenes/pi-subagents` still loads that package and its types. If subagents are optional for your extension, declare `@pixt/subagents` as an optional peer and handle an unavailable import or service.
+
+```ts
+import { getSubagentsService } from "@pixt/subagents";
+
+const service = getSubagentsService();
+const id = service?.spawn("coding", "Review the current plan");
+const record = id ? service?.getRecord(id) : undefined;
+```
+
+The import discovers this implementation independently of `Symbol.for("@gotgenes/pi-subagents:service")`. The accessor returns `undefined` when no direct service is loaded or multiple host runtimes make discovery ambiguous. This extension only claims an unoccupied reference slot and only removes its own value at shutdown. An occupied slot may belong to another implementation. Inspect `implementation` and `contractVersion` if discovering the service directly through the symbol.
+
+| Facade signature | Behavior |
+| --- | --- |
+| `spawn(profile, prompt, options?): string` | Returns an admitted ID immediately. `description` and `foreground` are accepted; neither makes the facade wait. `model`, `thinkingLevel`, `maxTurns`, `inheritContext`, and `bypassQueue` throw `unsupported_capability`. Unknown options fail validation. |
+| `getRecord(id): SubagentRecord \| undefined` | Returns a snapshot, or `undefined` for a missing run in the active parent. |
+| `listAgents(): SubagentRecord[]` | Returns snapshots newest first. |
+| `abort(id): boolean` | Returns `false` for missing or non-abortable runs. |
+| `steer(id, message): Promise<boolean>` | Returns `false` for missing, non-running, or unaccepted steers. |
+| `resume(id, prompt, options?): Promise<ResumeResult>` | Returns `{kind: "refused", reason}`. Supplied `claimOutcome` or `signal` rejects with `unsupported_capability`. |
+| `waitForAll(): Promise<void>`, `hasRunning(): boolean` | Wait for current parent work, including new work admitted during the wait, or check whether any is active. |
+| `registerWorkspaceProvider(provider): never` | Throws `unsupported_capability`. |
+
+Operations require live parent context and otherwise fail with `invalid_state`. Check the typed `RunFailure.code` rather than parsing messages or depending on class identity across module loaders. The facade reuses method names where possible; records and statuses are native v1, not reference types. There are no token/tool usage, transcript, child-session ID, queue, agent-file default, or workspace-provider compatibility claims.
+
+## Parent event API
+
+Subscribe to `multiagent:v1:reply` before emitting `multiagent:v1:request` on Pi's parent event bus. Requests have exactly `{version: 1, requestId, method, params}`. Successful replies have exactly `{version: 1, requestId, method, ok: true, result}`; failures have exactly `{version: 1, requestId, method, ok: false, error: {code, message, details?}}`. The package exports `Request`, `Reply`, and method types.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `ping` | `{}` | `{contractVersion: 1, implementation: "@pixt/subagents"}` |
+| `capabilities` | `{}` | `{profiles}` keyed by trusted profile name. Each entry lists operations, overrides, unsupported options with reasons, and `referenceEvents: []`. |
+| `spawn` | `{profile, prompt, description?, foreground?, model?, thinking?, maxTurns?, timeoutMs?}` | `{id, record}` on admission. The last four options are known but unsupported. Only the model tool waits in foreground mode. |
+| `getRecord` | `{id}` | `record` |
+| `listAgents` | `{}` | `{records}` newest first |
+| `abort` | `{id}` | `{accepted, record}` |
+| `steer` | `{id, message}` | `{accepted}` |
+| `resume` | `{id, prompt}` | `{kind: "refused", reason}` for a known run. |
+| `wait` | `{ids?, timeoutMs?}` | `{timedOut, records}`. With no IDs it selects current parent records. The default wait is 30 seconds. |
+
+Scope comes from the active Pi parent session. Callers cannot supply session IDs. Use a fresh request ID for each operation. Duplicate IDs within a parent runtime do not dispatch or reply again, even after settlement. IDs are kept for the parent runtime and are not carried across reloads. The first instance on a Pi event bus registers the responder. A stale or missing parent returns `invalid_state`. An asynchronous reply also fails with `invalid_state` if its parent context is replaced before it completes. A spawn that was admitted receives its ID before start updates are emitted. No listener means no reply. A consumer should set its own deadline, unsubscribe when done, and ignore late or unrelated replies. A consumer deadline does not cancel work.
+
+Requests must be plain JSON data, no more than 512 KiB as UTF-8 JSON and at most eight levels deep. IDs, method names and profile names are nonempty and at most 256 characters. Prompts and steer messages allow 1–65,536 UTF-16 code units; descriptions allow up to 1,024. Wait accepts up to 64 IDs and 0–3,600,000 integer milliseconds. `maxTurns`, when present, must be a nonnegative safe integer; `thinking` must be `off`, `minimal`, `low`, `medium`, `high` or `xhigh`; a spawn deadline must be 1–3,600,000 integer milliseconds. Valid values for unsupported overrides return `unsupported_capability`. Extra keys or malformed fields return `invalid_request`; unknown integer versions and methods return `unsupported_version` and `unsupported_method`. Requests with a safe request ID receive a correlated error even when malformed; an invalid or missing method string is echoed as `""`. Invalid IDs cannot be correlated and are ignored. Replies exceeding 1 MiB return `result_invalid`; fetch individual records when a list is too large.
+
+A record contains `id`, `profile`, `parentSessionId`, `status`, `createdAt`, `updatedAt`, `restoration`, and optional `outcome`. Timestamps are UTC; statuses are `starting`, `running`, `completed`, `failed`, `stopping`, `stopped`, and `interrupted`. Restoration is `{eligible: false, reason}` for the ephemeral Pi child. An outcome is `{kind: "observed" | "uncertain", result?, error?}`. The direct assistant result is a string with a 64 KiB serialized size limit. No optional fields are filled with `null` as a placeholder.
+
+### Run events
+
+`multiagent:v1:run:update` has `{version: 1, id, parentSessionId, transport: "pi-rpc", sequence, phase, progress?, raw?}`. There is one `starting` update and at most 64 transport updates. Transport phases are `running`, `assistant_delta`, `assistant`, `tool_start`, `tool_update`, `tool_end`, `agent_end`, `steer_accepted`, and `ui_confirmed`. Tool progress reports the observed tool name when available. Progress text is at most 2,048 UTF-16 code units. `raw` is `{transport: "pi-rpc", data}`. Its `data` contains only the observed RPC `type`, plus `command` and `success` for accepted prompt or steer responses, or `method` for a confirmation request. It does not copy whole RPC frames.
+
+`multiagent:v1:run:terminal` has the same base fields, `phase: "terminal"`, `status`, optional `result` or `error`, and `capabilities: {referenceEvents: []}`. Each newly admitted run has at most 65 updates followed by one terminal event. Sequences start at 1 and increase per run. Terminal statuses are `completed`, `failed`, or `stopped`. Events are live, not replayed on restoration. No reference `subagents:*` or `subagents:child:*` channels are emitted.
+
+| Reference channels in 25.0.5 | Pi RPC support |
+| --- | --- |
+| `subagents:created`, `subagents:started`, `subagents:steered` | Absent. Native admission and steer acceptance differ in timing and payload. |
+| `subagents:completed`, `subagents:failed`, `subagents:resuming`, `subagents:resumed`, `subagents:compacted` | Absent. Native run events omit reference status, usage, budgets, and compaction accounting. Resume is refused. |
+| `subagents:update`, `subagents:settings_loaded`, `subagents:settings_changed` | Absent. No child notification or reference settings API. |
+| `subagents:child:spawning`, `subagents:child:session-created`, `subagents:child:bound`, `subagents:child:completed`, `subagents:child:disposed` | Absent. RPC does not provide the child-session hooks and fields needed for these contracts. |
+
+## Retention and restoration
+
+Direct child records are stored as versioned custom entries in the invoking Pi session. On extension restart, an active or stopping record is restored as `interrupted` with an `uncertain` outcome. A child is never started again automatically. Resume is refused because the current transport cannot restore the ephemeral RPC session. Unload unpublishes the service, removes the request listener, and stops owned children.
 
 Direct records expire seven days after their last state update. This TTL applies only to direct parent-session child records; it does not govern workflow journals. The extension may be configured with `directRecordTtlMs` to override the default duration. Records from another parent session are not visible or controllable.

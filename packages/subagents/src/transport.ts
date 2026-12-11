@@ -24,7 +24,28 @@ export type RunErrorCode =
   | "internal_error";
 export type RunError = { code: RunErrorCode; message: string; details?: Record<string, unknown> };
 export type Outcome = { kind: "observed" | "uncertain"; result?: string; error?: RunError };
-export type Progress = { phase: string; text?: string };
+export type RawPiRpc = {
+  transport: "pi-rpc";
+  data:
+    | { type: "response"; command: "prompt" | "steer"; success: true }
+    | { type: "message_update" | "message_end" | "agent_end" }
+    | { type: "tool_execution_start" | "tool_execution_update" | "tool_execution_end" }
+    | { type: "extension_ui_request"; method: "confirm" };
+};
+export type Progress = {
+  phase:
+    | "running"
+    | "assistant"
+    | "assistant_delta"
+    | "tool_start"
+    | "tool_update"
+    | "tool_end"
+    | "agent_end"
+    | "steer_accepted"
+    | "ui_confirmed";
+  text?: string;
+  raw: RawPiRpc;
+};
 export type Profile = {
   cwd: string;
   args?: readonly string[];
@@ -150,10 +171,11 @@ export async function runChild(
       child.stdin.end();
     }
   };
-  const progress = (phase: string, value?: string) => {
+  const progress = (phase: Progress["phase"], data: RawPiRpc["data"], value?: string) => {
     if (count++ < maxProgress) {
       try {
-        onProgress({ phase, ...(value ? { text: value.slice(0, 2048) } : {}) });
+        const text = value?.slice(0, 2048).replace(/[\uD800-\uDBFF]$/u, "");
+        onProgress({ phase, ...(text ? { text } : {}), raw: { transport: "pi-rpc", data } });
       } catch {
         // An observer cannot crash the stdout reader or orphan its child.
       }
@@ -175,7 +197,7 @@ export async function runChild(
         return;
       if (record.method === "confirm" && profile.allowConfirm === true) {
         send({ type: "extension_ui_response", id: record.id, confirmed: true });
-        progress("ui_confirmed");
+        progress("ui_confirmed", { type: "extension_ui_request", method: "confirm" });
         return;
       }
       send({ type: "extension_ui_response", id: record.id, cancelled: true });
@@ -188,7 +210,7 @@ export async function runChild(
         steering.delete(record.id);
         resolveSteer?.(record.command === "steer" && record.success === true);
         if (record.command === "steer" && record.success === true) {
-          progress("steer_accepted");
+          progress("steer_accepted", { type: "response", command: "steer", success: true });
         }
         return;
       }
@@ -247,12 +269,32 @@ export async function runChild(
           fail("transport_lost", "Unknown prompt disposition");
           return;
         }
-        progress("running");
+        progress("running", { type: "response", command: "prompt", success: true });
         finishAfterSettlement();
       }
       return;
     }
-    if (record.type === "message_end") {
+    if (record.type === "message_update") {
+      const delta = record.assistantMessageEvent;
+      if (object(delta) && delta.type === "text_delta" && typeof delta.delta === "string")
+        progress("assistant_delta", { type: "message_update" }, delta.delta);
+    } else if (
+      record.type === "tool_execution_start" ||
+      record.type === "tool_execution_update" ||
+      record.type === "tool_execution_end"
+    ) {
+      const phase =
+        record.type === "tool_execution_start"
+          ? "tool_start"
+          : record.type === "tool_execution_update"
+            ? "tool_update"
+            : "tool_end";
+      progress(
+        phase,
+        { type: record.type },
+        typeof record.toolName === "string" ? record.toolName : undefined,
+      );
+    } else if (record.type === "message_end") {
       if (!object(record.message) || typeof record.message.role !== "string") {
         fail("transport_lost", "Invalid message event");
         return;
@@ -269,7 +311,7 @@ export async function runChild(
               .join("")
           : "";
         resultTooLarge = Buffer.byteLength(JSON.stringify(text), "utf8") > maxResultBytes;
-        progress("assistant", text);
+        progress("assistant", { type: "message_end" }, text);
       } else if (message.role === "toolResult" && message.isError === true) {
         toolError = "Final tool failed";
       }
@@ -277,7 +319,7 @@ export async function runChild(
       settled = true;
       finishAfterSettlement();
     } else if (record.type === "agent_end") {
-      progress("agent_end");
+      progress("agent_end", { type: "agent_end" });
     } else if (!rpcEvents.has(record.type)) {
       fail("transport_lost", "Unknown RPC event");
     }
@@ -334,8 +376,12 @@ export async function runChild(
   child.stdin.on("error", () => fail("transport_lost", "RPC stdin failed"));
   child.stderr.on("data", () => {}); // Drain stderr; never parse it as protocol.
   child.on("error", (error) => fail("startup_failed", String(error)));
-  child.on("exit", () => {
+  child.on("exit", (code, signal) => {
     exited = true;
+    if (!aborting && (code !== 0 || signal)) {
+      fail("transport_lost", "RPC child exited abnormally");
+      return;
+    }
     // The direct child has exited, but descendants may keep its pipes open.
     exitDrain = setTimeout(() => {
       if (closed || terminal) return;
