@@ -1,0 +1,154 @@
+{
+  "reference": "@gotgenes/pi-subagents",
+  "version": "25.0.5",
+  "source": "src/observation/subagent-events-observer.ts and src/lifecycle/child-lifecycle.ts",
+  "verifiedChannels": [],
+  "notEmitted": [
+    {
+      "channel": "subagents:created",
+      "payload": {
+        "keys": ["id", "type", "description", "isBackground"],
+        "meaning": "agent record created before limiter admission"
+      },
+      "gap": "Pi admission is reported after slot admission; no equivalent pre-admission event."
+    },
+    {
+      "channel": "subagents:started",
+      "payload": { "keys": ["id", "type", "description"], "meaning": "initial agent run started" },
+      "gap": "Pi emits native starting/running updates with different keys and admission timing."
+    },
+    {
+      "channel": "subagents:steered",
+      "payload": { "keys": ["id", "message"], "meaning": "steer accepted by reference session" },
+      "gap": "Pi reports RPC acceptance only; it cannot prove delivery or match reference session semantics."
+    },
+    {
+      "channel": "subagents:completed",
+      "payload": {
+        "keys": "identity plus reference completion/status/result/usage fields",
+        "meaning": "initial run completed"
+      },
+      "gap": "Pi terminal records and outcomes have different shape; usage and reference status are absent."
+    },
+    {
+      "channel": "subagents:failed",
+      "payload": {
+        "keys": "identity plus reference completion/status/error/usage fields",
+        "meaning": "initial run failed"
+      },
+      "gap": "Pi terminal records and outcomes have different shape; usage and reference status are absent."
+    },
+    {
+      "channel": "subagents:resuming",
+      "payload": {
+        "keys": ["id", "type", "description"],
+        "meaning": "a settled agent begins another run"
+      },
+      "gap": "Resume is refused for ephemeral Pi RPC sessions."
+    },
+    {
+      "channel": "subagents:resumed",
+      "payload": {
+        "keys": "identity plus reference completion/status/result/usage fields",
+        "meaning": "resumed run completed or failed"
+      },
+      "gap": "Resume is refused; terminal payload and usage fields also differ."
+    },
+    {
+      "channel": "subagents:compacted",
+      "payload": {
+        "keys": ["id", "type", "description", "reason", "tokensBefore", "compactionCount"],
+        "meaning": "reference child session compacted"
+      },
+      "gap": "No matching child-session compaction hook or accounting is exposed by Pi RPC."
+    },
+    {
+      "channel": "subagents:update",
+      "payload": {
+        "keys": ["id", "type", "description", "message"],
+        "meaning": "reference child sent a parent update"
+      },
+      "gap": "Pi transport progress is not a child-to-parent message and has a different contract."
+    },
+    {
+      "channel": "subagents:settings_loaded",
+      "payload": { "keys": ["settings"], "meaning": "reference settings loaded" },
+      "gap": "Pi profiles are trusted host configuration, not the reference settings lifecycle."
+    },
+    {
+      "channel": "subagents:settings_changed",
+      "payload": { "keys": ["settings", "persisted"], "meaning": "reference settings changed" },
+      "gap": "There is no equivalent runtime settings mutation API."
+    },
+    {
+      "channel": "subagents:child:spawning",
+      "payload": {
+        "fields": { "agentName": "string", "parentSessionId": "string?" },
+        "meaning": "child run announced before session creation"
+      },
+      "gap": "Pi RPC process events do not expose the reference child manager contract."
+    },
+    {
+      "channel": "subagents:child:session-created",
+      "payload": {
+        "fields": { "sessionId": "string", "parentSessionId": "string?" },
+        "meaning": "child session created immediately before extension binding"
+      },
+      "gap": "Pi child session identity is not exposed as a reference session lifecycle event."
+    },
+    {
+      "channel": "subagents:child:bound",
+      "payload": {
+        "fields": { "sessionId": "string", "parentSessionId": "string?" },
+        "meaning": "child extensions finished binding before first turn"
+      },
+      "gap": "No equivalent reference manager binding is observable."
+    },
+    {
+      "channel": "subagents:child:completed",
+      "payload": {
+        "fields": { "sessionDir": "string", "agentName": "string", "turnBudget": "object?" },
+        "meaning": "child prompt resolved, including stopped runs"
+      },
+      "gap": "Pi run settlement is not the reference child lifecycle completion."
+    },
+    {
+      "channel": "subagents:child:disposed",
+      "payload": {
+        "fields": { "sessionId": "string" },
+        "meaning": "child resources disposed in run finally"
+      },
+      "gap": "Pi process cleanup does not expose the reference disposal event or payload."
+    }
+  ],
+  "requiredBeforeAnyFutureClaim": ["success", "failure", "abort", "steer", "restart"],
+  "toolArgumentGaps": {
+    "referenceSpawn": [
+      "subagent_type",
+      "prompt",
+      "description",
+      "model?",
+      "thinking?",
+      "max_turns?",
+      "run_in_background?",
+      "resume?",
+      "inherit_context?"
+    ],
+    "referenceGetResult": ["agent_id", "wait?", "timeout?", "verbose?"],
+    "referenceSteer": ["agent_id", "message"],
+    "piOnlyArguments": ["profile", "foreground", "timeoutMs"],
+    "referenceOptionsNotSupported": [
+      "max_turns",
+      "model",
+      "thinking",
+      "resume",
+      "inherit_context",
+      "verbose"
+    ],
+    "notes": [
+      "timeout uses seconds on reference get_subagent_result and milliseconds on Pi get_subagent_result",
+      "reference agent definitions and resume behavior are not provided by Pi profiles",
+      "imports and service facade types are not drop-in compatible"
+    ]
+  }
+}

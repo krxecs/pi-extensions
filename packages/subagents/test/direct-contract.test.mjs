@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as pkg from "@pixt/subagents";
@@ -12,6 +12,9 @@ const request = (requestId, method = "ping", params = {}) => ({
   params,
 });
 const slot = Symbol.for("@gotgenes/pi-subagents:service");
+const referenceFixture = JSON.parse(
+  await readFile(new URL("./fixtures/reference-25.0.5-events.json", import.meta.url), "utf8"),
+);
 const hosts = [];
 function host(config = {}, bus) {
   let sessionId = "parent-1";
@@ -436,6 +439,30 @@ test("a successful run exposes exact public records and bounded ordered tagged u
   } finally {
     await close();
   }
+});
+
+test("reference compatibility fixture stays pinned and all unverified channels remain absent", async () => {
+  expect(referenceFixture.reference).toBe("@gotgenes/pi-subagents");
+  expect(referenceFixture.version).toBe("25.0.5");
+  expect(referenceFixture.verifiedChannels).toEqual([]);
+  expect(referenceFixture.requiredBeforeAnyFutureClaim).toEqual([
+    "success",
+    "failure",
+    "abort",
+    "steer",
+    "restart",
+  ]);
+  const channels = referenceFixture.notEmitted.map(({ channel }) => channel);
+  expect(new Set(channels).size).toBe(channels.length);
+  expect(channels).toContain("subagents:child:disposed");
+  expect(channels).toContain("subagents:settings_changed");
+
+  const h = host();
+  await h.start();
+  await h.request(request("reference-capabilities", "capabilities"));
+  expect(h.replies().at(-1).result.profiles.coding.referenceEvents).toEqual([]);
+  expect(h.emitted.some(({ name }) => channels.includes(name))).toBe(false);
+  h.shutdown();
 });
 
 test("an abnormal child exit after settlement does not emit a successful terminal event", async () => {

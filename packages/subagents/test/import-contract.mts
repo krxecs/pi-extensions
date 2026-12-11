@@ -1,3 +1,4 @@
+import type { SubagentRecord as ReferenceSubagentRecord } from "@gotgenes/pi-subagents";
 import {
   getSubagentsService,
   type Reply,
@@ -24,6 +25,12 @@ export function readUpdate(update: RunUpdate) {
 
 // @ts-expect-error Parent scope comes from Pi, not from request fields.
 export const forgedPing: Request = { ...ping, parentSessionId: "someone-else" };
+export function verifyReferenceRecordIsNotDropIn(record: SubagentRecord) {
+  // @ts-expect-error Native v1 records are not reference SubagentRecord values.
+  const referenceRecord: ReferenceSubagentRecord = record;
+  return referenceRecord;
+}
+
 export function readReferenceOnlyField(record: SubagentRecord) {
   // @ts-expect-error Direct Pi RPC records do not expose a reference transcript.
   return record.outputFile;

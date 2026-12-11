@@ -77,6 +77,19 @@ A record contains `id`, `profile`, `parentSessionId`, `status`, `createdAt`, `up
 | `subagents:update`, `subagents:settings_loaded`, `subagents:settings_changed` | Absent. No child notification or reference settings API. |
 | `subagents:child:spawning`, `subagents:child:session-created`, `subagents:child:bound`, `subagents:child:completed`, `subagents:child:disposed` | Absent. RPC does not provide the child-session hooks and fields needed for these contracts. |
 
+`packages/subagents/test/fixtures/reference-25.0.5-events.json` records the reviewed reference channel inventory, known payload keys and meanings, and the scenarios required for future parity testing. The verified set remains empty; the inventory is not a differential trace and is not evidence that any channel matches. Current native tests assert the empty capability claim and check no reference channel on the covered path. Promote a channel only after captured reference and Pi traces for success, failure, abort, steer, and restart match on keys, values, types, ordering, and semantics.
+
+### Other compatibility gaps
+
+| Surface | Reference 25.0.5 | Pi RPC extension | Gap |
+| --- | --- | --- | --- |
+| Spawn tool | `subagent_type`, `prompt`, required `description`, optional `model`, `thinking`, `max_turns`, `run_in_background`, `resume`, `inherit_context` | `profile`, `prompt`, optional `description`, `foreground` | Named trusted profiles replace reference agent definitions; model/thinking overrides, resume, context inheritance, and max-turn options are not supported. |
+| Result tool | `agent_id`, `wait`, `timeout` (seconds), `verbose` | `id`, `timeoutMs` (milliseconds) | No conversation transcript/verbose result; timeout units and names differ. |
+| Steer tool | `agent_id`, `message` | `id`, `message` | Acceptance is reported, not delivery. |
+| Status/usage | Reference status, token/tool usage, budgets, transcript and session data | Native status/outcome; no usage, budget, transcript or child-session ID | Absent or structurally different; do not map native records to reference records. |
+| Resume/restart | Reference may resume an available session; lifecycle includes resuming/resumed | Ephemeral RPC sessions are not reattached; restored active records become interrupted/uncertain | Resume is refused; restart does not rerun work. |
+| Imports/service | `@gotgenes/pi-subagents` facade and service types | Changed import `@pixt/subagents`, native v1 types and guarded shared slot | Not drop-in compatible; no ACP or private-reference-API promise. |
+
 ## Retention and restoration
 
 Direct child records are stored as versioned custom entries in the invoking Pi session. On extension restart, an active or stopping record is restored as `interrupted` with an `uncertain` outcome. A child is never started again automatically. Resume is refused because the current transport cannot restore the ephemeral RPC session. Unload unpublishes the service, removes the request listener, and stops owned children.
