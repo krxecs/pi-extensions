@@ -451,7 +451,7 @@ test("real Pi acknowledges a running steer without equating it with delivery", {
       {
         piAccepted: response.details.accepted,
       },
-      "accepted",
+      { steerOutcome: "accepted" },
     );
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
     expect(result.details.timedOut).toBe(false);

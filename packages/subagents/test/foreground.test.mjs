@@ -169,7 +169,7 @@ for (const [status, expected] of [
             outcomeKind: result.details.outcome.kind,
             errorCode: result.details.outcome.error?.code,
           },
-          "observed",
+          { evidencePin: "observed" },
         );
     } finally {
       await fixture.close();

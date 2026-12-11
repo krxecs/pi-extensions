@@ -1,6 +1,7 @@
 import {
   checked,
   emptyParams,
+  facadeSpawnRejects,
   methodParams,
   type ResumeResult,
   rejectOptions,
@@ -62,7 +63,7 @@ export function publishFacade(runs: RunService, parent: () => string) {
       const opts = checkedOptions(options, "Invalid spawn options");
       if (Object.hasOwn(opts, "profile") || Object.hasOwn(opts, "prompt"))
         throw new RunFailure("invalid_request", "Invalid spawn options");
-      rejectOptions(opts, ["model", "thinkingLevel", "maxTurns", "inheritContext", "bypassQueue"]);
+      rejectOptions(opts, facadeSpawnRejects);
       validateJSON(opts);
       validateSpawn({ ...opts, profile, prompt });
       return runs.spawn(parent(), profile, prompt).id;

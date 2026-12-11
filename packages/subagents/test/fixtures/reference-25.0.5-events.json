@@ -192,6 +192,10 @@
     }
   ],
   "requiredBeforeAnyFutureClaim": ["success", "failure", "abort", "steer", "restart"],
+  "comparisonCaveats": [
+    "the comparison is one-sided: reference traces pin reference payloads while piEvidence pins Pi channel and outcome facts, not payload equivalence",
+    "subagents:* and subagents:child:* interleaving is not pinned: the two streams come from separate emitters, so only intra-stream order is compared"
+  ],
   "piEvidence": {
     "success": { "status": "completed", "outcomeKind": "observed" },
     "failure": {
@@ -203,14 +207,12 @@
       "accepted": {
         "referenceAccepted": true,
         "piAccepted": true,
-        "piAcceptanceEvent": true,
-        "piDeliveryObserved": false
+        "piAcceptanceEvent": true
       },
       "rejected": {
         "referenceAccepted": false,
         "piAccepted": false,
-        "piAcceptanceEvent": false,
-        "piDeliveryObserved": false
+        "piAcceptanceEvent": false
       }
     },
     "restart": { "status": "interrupted", "outcomeKind": "uncertain", "resumeKind": "refused" }
@@ -523,6 +525,7 @@
     ],
     "notes": [
       "timeout uses seconds on reference get_subagent_result and milliseconds on Pi get_subagent_result",
+      "Pi maps the reference run_in_background option to foreground (run_in_background !== true)",
       "Pi caps the reference-shaped timeout at 3600 seconds (its wait limit); the reference accepts up to 2,147,483.647 seconds",
       "reference agent definitions and resume behavior are not provided by Pi profiles",
       "imports and service facade types are not drop-in compatible"

@@ -551,7 +551,7 @@ test("an abnormal child exit after settlement does not emit a successful termina
         outcomeKind: h.replies().at(-1).result.records[0].outcome.kind,
         errorCode: terminal[0].value.error.code,
       },
-      "crashed",
+      { evidencePin: "crashed" },
     );
   } finally {
     await close();
@@ -577,7 +577,7 @@ test("steer and abort run paths emit no unverified reference channels", async ()
       {
         piAccepted: false,
       },
-      "rejected",
+      { steerOutcome: "rejected" },
     );
 
     const abortStart = h.emitted.length;

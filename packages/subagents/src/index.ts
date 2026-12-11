@@ -6,7 +6,6 @@ import {
   runError,
   spawnToolParams,
   steerToolParams,
-  validateJSON,
   validateToolResult,
   validateToolSpawn,
   validateToolSteer,
@@ -17,6 +16,7 @@ import {
   type ChildRecord,
   type Config,
   DEFAULT_DIRECT_RECORD_TTL_MS,
+  MAX_TIMEOUT_MS,
   RunFailure,
   RunService,
 } from "./service.js";
@@ -25,7 +25,7 @@ export type { Method, MethodResults, Params, Reply, Request, ResumeResult } from
 export type { ResumeOptions, SpawnOptions, SubagentRecord, SubagentsService } from "./facade.js";
 export { getSubagentsService } from "./facade.js";
 export type { ChildRecord, RunTerminal, RunUpdate } from "./service.js";
-export { RunFailure } from "./service.js";
+export { RunFailure, VERIFIED_REFERENCE_CHANNELS } from "./service.js";
 export type { RawPiRpc, RunError, RunErrorCode } from "./transport.js";
 export type ForegroundConfig = Config;
 
@@ -55,7 +55,6 @@ function registerTools(
     parameters: spawnToolParams,
     execute(_callId, input, signal, onUpdate, ctx) {
       return toolResult(async () => {
-        validateJSON(input);
         const params = validateToolSpawn(input);
         const parent = session(ctx);
         const spawned = service.spawn(
@@ -131,7 +130,7 @@ export function createSubagentsExtension(config: Config) {
   const directRecordTtlMs = config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS;
   if (!Number.isSafeInteger(childSlots) || childSlots < 1 || childSlots > 64)
     throw new Error("Invalid child slot limit");
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000)
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS)
     throw new Error("Invalid child deadline");
   if (!Number.isSafeInteger(abortGraceMs) || abortGraceMs < 1 || abortGraceMs > 60_000)
     throw new Error("Invalid abort grace");

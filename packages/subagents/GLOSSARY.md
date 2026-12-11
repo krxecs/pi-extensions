@@ -10,7 +10,8 @@ Terms used across issues, tests, and docs for `@pixt/subagents`. Conventions liv
 | Differential fixture | `test/fixtures/reference-25.0.5-events.json`: ordered reference traces per scenario, expected Pi native outcomes, and recorded gaps. |
 | Channel trace | One scenario's ordered `subagents:*` (or `subagents:child:*`) emissions captured from pinned-reference code. |
 | `verifiedChannels` | Fixture list of channels proven reference-equivalent; empty until live traces match keys, values, types, ordering, and meaning. |
-| Evidence variant | Which Pi failure evidence a scenario pins: `crashed` (transport lost, uncertain outcome) vs `observed` (real-Pi terminal, observed outcome). |
+| Evidence variant | Which Pi failure evidence a scenario pins: `crashed` (transport lost, uncertain outcome) vs `observed` (real-Pi terminal, observed outcome). The differential helper selects it via `evidencePin`; steer outcome selection uses `steerOutcome`. |
+| Comparison caveat | A pinned limit of the differential fixture, recorded in `comparisonCaveats`: the payload comparison is one-sided, and child-stream interleaving is not pinned. |
 | Profile | A trusted named Pi spawn configuration; replaces pinned-reference agent definitions. |
 | Direct run | A child started through the Pi RPC `multiagent:v1:run/*` surface owned by this extension. |
 | Ephemeral RPC session | The child session an RPC child runs in; it is never reattached, so resume is refused. |

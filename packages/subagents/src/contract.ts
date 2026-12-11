@@ -1,18 +1,24 @@
 import { type Static, type TSchema, Type } from "typebox";
 import { Value } from "typebox/value";
-import { type ChildRecord, type Config, RunFailure } from "./service.js";
+import {
+  type ChildRecord,
+  type Config,
+  MAX_TIMEOUT_MS,
+  RunFailure,
+  VERIFIED_REFERENCE_CHANNELS,
+} from "./service.js";
 import type { RunError } from "./transport.js";
 
 const object = <T extends Record<string, TSchema>>(properties: T) =>
   Type.Object(properties, { additionalProperties: false });
 const ID_MAX_LENGTH = 256;
 // The reference get_subagent_result accepts seconds up to setTimeout's ceiling
-// (2,147,483.647); Pi caps here because RunService.wait rejects waits above
-// 3,600,000 ms. The narrower bound is a published gap, not parity.
-export const MAX_RESULT_TIMEOUT_SECONDS = 3_600;
+// (2,147,483.647); Pi derives its cap from the one-hour wait/deadline ceiling.
+// The narrower bound is a published gap, not parity.
+export const MAX_RESULT_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const id = Type.String({ minLength: 1, maxLength: ID_MAX_LENGTH });
 const text = Type.String({ minLength: 1, maxLength: 65536 });
-const timeout = Type.Integer({ minimum: 0, maximum: 3_600_000 });
+const timeout = Type.Integer({ minimum: 0, maximum: MAX_TIMEOUT_MS });
 const spawnOptions = {
   description: Type.Optional(Type.String({ maxLength: 1024 })),
   foreground: Type.Optional(Type.Boolean()),
@@ -23,6 +29,25 @@ const overrides = {
   maxTurns: "Transport cannot enforce a turn count",
   timeoutMs: "Per-spawn deadline override is not supported",
 };
+// Single inventory of advertised unsupported operations. validateSpawn and the
+// facade enforce the subsets that can actually arrive as spawn options.
+const unsupportedReasons = {
+  ...overrides,
+  resume: "Ephemeral Pi RPC child session cannot be restored",
+  cwd: "Workspace is fixed by the trusted profile",
+  tools: "Tool selection is fixed by the trusted profile",
+  inheritContext: "Parent context inheritance is not supported",
+  bypassQueue: "Direct calls reject at capacity",
+  workspaceProvider: "Workspace is fixed by the trusted profile",
+} as const;
+// Options the facade rejects early, before spending the JSON budget on them.
+export const facadeSpawnRejects = [
+  "model",
+  "thinkingLevel",
+  "maxTurns",
+  "inheritContext",
+  "bypassQueue",
+] as const;
 export const emptyParams = object({});
 export const methodParams = {
   ping: emptyParams,
@@ -43,7 +68,7 @@ export const methodParams = {
       ]),
     ),
     maxTurns: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
-    timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 3_600_000 })),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_TIMEOUT_MS })),
   }),
   getRecord: object({ id }),
   listAgents: emptyParams,
@@ -122,16 +147,8 @@ export function capabilities(config: Config) {
         {
           operations: profileOperations,
           overrides: ["description", "foreground"] as const,
-          unsupported: {
-            ...overrides,
-            resume: "Ephemeral Pi RPC child session cannot be restored",
-            cwd: "Workspace is fixed by the trusted profile",
-            tools: "Tool selection is fixed by the trusted profile",
-            inheritContext: "Parent context inheritance is not supported",
-            bypassQueue: "Direct calls reject at capacity",
-            workspaceProvider: "Workspace is fixed by the trusted profile",
-          },
-          referenceEvents: [] as const,
+          unsupported: unsupportedReasons,
+          referenceEvents: VERIFIED_REFERENCE_CHANNELS,
         },
       ]),
     ),
@@ -187,7 +204,7 @@ export function rejectOptions(value: Record<string, unknown>, options: readonly 
 
 export function validateToolSpawn(value: unknown) {
   try {
-    const params = checked(spawnToolParams, value);
+    const params = parseJson(spawnToolParams, value);
     return "subagent_type" in params
       ? {
           profile: params.subagent_type,

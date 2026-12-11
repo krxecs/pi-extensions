@@ -11,6 +11,12 @@ import {
   runChild,
 } from "./transport.js";
 
+// One-hour ceiling shared by wait timeouts and per-child deadlines.
+export const MAX_TIMEOUT_MS = 3_600_000;
+// Channels proven exact against the pinned reference. Promotion requires a
+// matching live trace (fixture.verifiedChannels); until then nothing is claimed.
+export const VERIFIED_REFERENCE_CHANNELS: readonly string[] = [];
+
 export type ChildRecord = {
   id: string;
   profile: string;
@@ -48,7 +54,7 @@ export type RunTerminal = RunEventBase & {
   status: "completed" | "failed" | "stopped";
   result?: string;
   error?: RunError;
-  capabilities: { referenceEvents: readonly [] };
+  capabilities: { referenceEvents: readonly string[] };
 };
 
 export type Config = {
@@ -301,7 +307,7 @@ export class RunService {
           status,
           ...(record.outcome?.result !== undefined ? { result: record.outcome.result } : {}),
           ...(record.outcome?.error ? { error: structuredClone(record.outcome.error) } : {}),
-          capabilities: { referenceEvents: [] },
+          capabilities: { referenceEvents: VERIFIED_REFERENCE_CHANNELS },
         } satisfies RunTerminal);
       }
     });
@@ -319,13 +325,14 @@ export class RunService {
   ) {
     if (
       timeoutMs !== null &&
-      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 3_600_000)
+      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_TIMEOUT_MS)
     )
       throw new RunFailure("invalid_request", "Invalid wait timeout");
     const selected =
       ids?.map((id) => this.entry(sessionId, id)) ??
       this.listAgents(sessionId).map(({ id }) => this.entry(sessionId, id));
-    if (signal?.aborted) throw new RunFailure("invalid_state", "Result wait cancelled");
+    const cancelled = () => new RunFailure("invalid_state", "Result wait cancelled");
+    if (signal?.aborted) throw cancelled();
     if (selected.every(({ record }) => !isActive(record)))
       return { timedOut: false, records: selected.map(({ record }) => snapshot(record)) };
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -333,7 +340,7 @@ export class RunService {
     const waitLimit = new Promise<true>((resolve, reject) => {
       if (timeoutMs !== null) timer = setTimeout(() => resolve(true), timeoutMs);
       if (signal) {
-        cancel = () => reject(new RunFailure("invalid_state", "Result wait cancelled"));
+        cancel = () => reject(cancelled());
         signal.addEventListener("abort", cancel, { once: true });
       }
     });
