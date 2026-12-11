@@ -7,6 +7,16 @@ export const differentialFixture = JSON.parse(
 );
 const referenceChannels = new Set(differentialFixture.notEmitted.map(({ channel }) => channel));
 
+// Encode a tool parameter schema as { name: "type" | "type?" } for fixture pinning.
+export function toolSchemaShape(schema) {
+  return Object.fromEntries(
+    Object.entries(schema.properties).map(([name, property]) => [
+      name,
+      `${property.type}${schema.required?.includes(name) ? "" : "?"}`,
+    ]),
+  );
+}
+
 // Compare observed Pi behavior to the independent pinned reference traces.
 // The comparison is one-sided (fixture comparisonCaveats): traces pin
 // reference payloads, evidence pins Pi channel/outcome facts. Non-parity is
@@ -23,6 +33,12 @@ export function expectPiDifferential(
     .filter(({ name }) => referenceChannels.has(name))
     .map(({ name, value }) => ({ channel: name, data: value }));
   expect(actualChannels, `${scenario} Pi reference channels`).toEqual(trace.piReferenceEvents);
+  // Only channels proven exact may be emitted: any subagents:* channel outside
+  // the pinned reference inventory is an unverified emission and fails here.
+  const unverified = emitted
+    .map(({ name }) => name)
+    .filter((name) => name.startsWith("subagents:") && !referenceChannels.has(name));
+  expect(unverified, `${scenario} unverified subagents emissions`).toEqual([]);
   let observed = evidence;
   if (scenario === "steer") {
     const referenceSteerEvents =
@@ -38,9 +54,9 @@ export function expectPiDifferential(
       ),
     };
   }
-  // Steer evidence is pinned per outcome (accepted/rejected); other scenarios
-  // pin at most one evidence variant (failure: crashed/observed).
-  const pin = scenario === "steer" ? (evidencePin ?? steerOutcome ?? "accepted") : evidencePin;
+  // Steer evidence is pinned per outcome (accepted/rejected) via steerOutcome;
+  // failure evidence is pinned per variant (crashed/observed) via evidencePin.
+  const pin = scenario === "steer" ? steerOutcome : evidencePin;
   expect(observed, `${scenario} Pi native outcome`).toEqual(
     pin ? differentialFixture.piEvidence[scenario][pin] : differentialFixture.piEvidence[scenario],
   );

@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
+import { toolSchemaShape } from "./differential.mjs";
 
 const referenceEntry = new URL(import.meta.resolve("@gotgenes/pi-subagents"));
 const { SubagentEventsObserver } = await import(
@@ -53,6 +54,13 @@ function observerFor(events) {
   });
 }
 
+// Drive one reference run through the observer: created, started, finished.
+function driveRun(observer, record, kind = "initial") {
+  observer.onSubagentCreated(record);
+  observer.onSubagentRunStarted(record, kind);
+  observer.onSubagentRunFinished(record, kind);
+}
+
 function captureReferenceChildScenario(scenario) {
   const events = [];
   const lifecycle = createChildLifecyclePublisher((channel, data) =>
@@ -63,7 +71,12 @@ function captureReferenceChildScenario(scenario) {
   lifecycle.sessionCreated({ sessionId: "child-1", parentSessionId: "parent-1" });
   lifecycle.bound({ sessionId: "child-1", parentSessionId: "parent-1" });
   if (scenario !== "failure") {
-    lifecycle.completed({ sessionDir: "/tmp/child-1", agentName: "coding" });
+    // The runtime passes the turn budget on first-run completion.
+    lifecycle.completed({
+      sessionDir: "/tmp/child-1",
+      agentName: "coding",
+      turnBudget: { used: 2, phase: "within" },
+    });
   }
   lifecycle.disposed({ sessionId: "child-1" });
   return events;
@@ -75,9 +88,7 @@ async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
   const record = makeRecord();
   switch (scenario) {
     case "success":
-      observer.onSubagentCreated(record);
-      observer.onSubagentRunStarted(record, "initial");
-      observer.onSubagentRunFinished(record, "initial");
+      driveRun(observer, record);
       break;
     case "failure": {
       const failed = makeRecord({
@@ -86,16 +97,12 @@ async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
         error: "fixture failure",
         isTerminalError: () => true,
       });
-      observer.onSubagentCreated(failed);
-      observer.onSubagentRunStarted(failed, "initial");
-      observer.onSubagentRunFinished(failed, "initial");
+      driveRun(observer, failed);
       break;
     }
     case "abort": {
       const stopped = makeRecord({ status: "stopped", result: undefined });
-      observer.onSubagentCreated(stopped);
-      observer.onSubagentRunStarted(stopped, "initial");
-      observer.onSubagentRunFinished(stopped, "initial");
+      driveRun(observer, stopped);
       break;
     }
     case "steer": {
@@ -112,6 +119,18 @@ async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
       break;
     }
     case "restart": {
+      // The reference extension loads settings at session start, emitting
+      // subagents:settings_loaded before the lifecycle handler runs.
+      const directory = await mkdtemp(path.join(tmpdir(), "restart-"));
+      try {
+        new SettingsManager({
+          emit: (channel, data) => events.push({ channel, data }),
+          cwd: directory,
+          agentDir: path.join(directory, "agent"),
+        }).load();
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
       const lifecycle = new SessionLifecycleHandler(
         { setSessionContext: () => {}, clearSessionContext: () => {} },
         { clearCompleted: async () => {}, abortAll: () => {}, dispose: async () => {} },
@@ -202,14 +221,7 @@ test("pinned reference spawn tool schema matches the checked-in argument invento
     fixture.toolArgumentGaps.referenceSpawn.map((name) => name.replace(/\?$/, "")).sort(),
   );
   expect(schema.required.sort()).toEqual(["description", "prompt", "subagent_type"]);
-  expect(
-    Object.fromEntries(
-      Object.entries(schema.properties).map(([name, property]) => [
-        name,
-        `${property.type}${schema.required.includes(name) ? "" : "?"}`,
-      ]),
-    ),
-  ).toEqual(fixture.toolArgumentGaps.referenceSpawnTypes);
+  expect(toolSchemaShape(schema)).toEqual(fixture.toolArgumentGaps.referenceSpawnTypes);
 });
 
 test("pinned reference result timeout rejects zero and accepts the timer boundary", async () => {
@@ -231,20 +243,13 @@ test("pinned reference result timeout rejects zero and accepts the timer boundar
 });
 
 test("pinned reference result and steer tool schemas match the checked-in argument inventory", () => {
-  const shape = (tool) =>
-    Object.fromEntries(
-      Object.entries(tool.parameters.properties).map(([name, property]) => [
-        name,
-        `${property.type}${tool.parameters.required?.includes(name) ? "" : "?"}`,
-      ]),
-    );
   const get = new GetResultTool({ getRecord: () => undefined }, {}).toToolDefinition();
   const steer = new SteerTool(
     { getRecord: () => undefined },
     { emit: () => {} },
   ).toToolDefinition();
-  expect(shape(get)).toEqual(fixture.toolArgumentGaps.referenceGetResultTypes);
-  expect(shape(steer)).toEqual(fixture.toolArgumentGaps.referenceSteerTypes);
+  expect(toolSchemaShape(get.parameters)).toEqual(fixture.toolArgumentGaps.referenceGetResultTypes);
+  expect(toolSchemaShape(steer.parameters)).toEqual(fixture.toolArgumentGaps.referenceSteerTypes);
 });
 
 test("pinned reference emits the checked-in traces for the remaining reference channels", async () => {

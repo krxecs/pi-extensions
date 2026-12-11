@@ -3,6 +3,8 @@ import { Value } from "typebox/value";
 import {
   type ChildRecord,
   type Config,
+  JSON_BUDGET_BYTES,
+  MAX_TEXT_LENGTH,
   MAX_TIMEOUT_MS,
   RunFailure,
   VERIFIED_REFERENCE_CHANNELS,
@@ -17,7 +19,7 @@ const ID_MAX_LENGTH = 256;
 // The narrower bound is a published gap, not parity.
 export const MAX_RESULT_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const id = Type.String({ minLength: 1, maxLength: ID_MAX_LENGTH });
-const text = Type.String({ minLength: 1, maxLength: 65536 });
+const text = Type.String({ minLength: 1, maxLength: MAX_TEXT_LENGTH });
 const timeout = Type.Integer({ minimum: 0, maximum: MAX_TIMEOUT_MS });
 const spawnOptions = {
   description: Type.Optional(Type.String({ maxLength: 1024 })),
@@ -245,7 +247,7 @@ export function correlationField(value: unknown, key: "requestId" | "method"): s
   return safeId(field) ? field : undefined;
 }
 export function validateJSON(value: unknown) {
-  let budget = 512 * 1024;
+  let budget = JSON_BUDGET_BYTES;
   const visit = (item: unknown, depth: number): boolean => {
     if (--budget < 0 || depth > 8) return false;
     if (typeof item === "string") {
@@ -274,6 +276,6 @@ export function validateJSON(value: unknown) {
       );
     });
   };
-  if (!visit(value, 0) || Buffer.byteLength(JSON.stringify(value)) > 512 * 1024)
+  if (!visit(value, 0) || Buffer.byteLength(JSON.stringify(value)) > JSON_BUDGET_BYTES)
     throw new RunFailure("invalid_request", "Expected a JSON payload of at most 512 KiB");
 }

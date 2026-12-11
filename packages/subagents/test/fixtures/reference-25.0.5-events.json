@@ -194,7 +194,8 @@
   "requiredBeforeAnyFutureClaim": ["success", "failure", "abort", "steer", "restart"],
   "comparisonCaveats": [
     "the comparison is one-sided: reference traces pin reference payloads while piEvidence pins Pi channel and outcome facts, not payload equivalence",
-    "subagents:* and subagents:child:* interleaving is not pinned: the two streams come from separate emitters, so only intra-stream order is compared"
+    "subagents:* and subagents:child:* interleaving is not pinned: the two streams come from separate emitters, so only intra-stream order is compared",
+    "lifecycle order is pinned within each reference trace and re-verified against the pinned implementation on every test run; no cross-implementation order comparison exists because Pi emits none of the reference channels"
   ],
   "piEvidence": {
     "success": { "status": "completed", "outcomeKind": "observed" },
@@ -349,7 +350,11 @@
         },
         {
           "channel": "subagents:child:completed",
-          "data": { "sessionDir": "/tmp/child-1", "agentName": "coding" }
+          "data": {
+            "sessionDir": "/tmp/child-1",
+            "agentName": "coding",
+            "turnBudget": { "used": 2, "phase": "within" }
+          }
         },
         { "channel": "subagents:child:disposed", "data": { "sessionId": "child-1" } }
       ],
@@ -451,7 +456,11 @@
         },
         {
           "channel": "subagents:child:completed",
-          "data": { "sessionDir": "/tmp/child-1", "agentName": "coding" }
+          "data": {
+            "sessionDir": "/tmp/child-1",
+            "agentName": "coding",
+            "turnBudget": { "used": 2, "phase": "within" }
+          }
         },
         { "channel": "subagents:child:disposed", "data": { "sessionId": "child-1" } }
       ],
@@ -469,8 +478,8 @@
       "piReferenceEvents": []
     },
     "restart": {
-      "meaning": "session restart clears completed records without replaying lifecycle events",
-      "events": [],
+      "meaning": "session start loads settings, then clears completed records without replaying lifecycle events",
+      "events": [{ "channel": "subagents:settings_loaded", "data": { "settings": {} } }],
       "childEvents": [],
       "piReferenceEvents": []
     }

@@ -13,9 +13,13 @@ import {
 
 // One-hour ceiling shared by wait timeouts and per-child deadlines.
 export const MAX_TIMEOUT_MS = 3_600_000;
+// Maximum prompt and steer message length, shared by tool schemas and runtime checks.
+export const MAX_TEXT_LENGTH = 65_536;
+// JSON payload budget for bus and tool arguments, in bytes.
+export const JSON_BUDGET_BYTES = 512 * 1024;
 // Channels proven exact against the pinned reference. Promotion requires a
 // matching live trace (fixture.verifiedChannels); until then nothing is claimed.
-export const VERIFIED_REFERENCE_CHANNELS: readonly string[] = [];
+export const VERIFIED_REFERENCE_CHANNELS: readonly string[] = Object.freeze<string[]>([]);
 
 export type ChildRecord = {
   id: string;
@@ -28,6 +32,19 @@ export type ChildRecord = {
   outcome?: Outcome;
 };
 type StoredRecord = ChildRecord & { locator: { cwd: string; cliPath?: string } };
+// Top-level keys of a stored record. The restore boundary rejects anything
+// else, so an untrusted entry cannot inject fields into snapshots and replies.
+const STORED_RECORD_KEYS = [
+  "id",
+  "profile",
+  "parentSessionId",
+  "status",
+  "createdAt",
+  "updatedAt",
+  "restoration",
+  "outcome",
+  "locator",
+];
 const snapshot = (record: StoredRecord): ChildRecord => {
   const { locator, restoration, outcome, ...rest } = record;
   return {
@@ -87,6 +104,7 @@ type SessionStore = {
 const isChildRecord = (value: unknown): value is StoredRecord => {
   if (!value || typeof value !== "object") return false;
   const record = value as Partial<StoredRecord>;
+  if (Object.keys(record).some((key) => !STORED_RECORD_KEYS.includes(key))) return false;
   return (
     typeof record.id === "string" &&
     typeof record.profile === "string" &&
@@ -218,7 +236,8 @@ export class RunService {
       ? this.config.profiles[profileName]
       : undefined;
     if (!profile) throw new RunFailure("invalid_request", "Unknown profile");
-    if (!prompt || prompt.length > 65536) throw new RunFailure("invalid_request", "Invalid prompt");
+    if (!prompt || prompt.length > MAX_TEXT_LENGTH)
+      throw new RunFailure("invalid_request", "Invalid prompt");
     if (this.active >= (this.config.childSlots ?? 4))
       throw new RunFailure("capacity_exceeded", "All child slots are occupied");
     const now = new Date().toISOString();
@@ -234,13 +253,16 @@ export class RunService {
     };
     const controller = new AbortController();
     let sequence = 0;
+    const base = () => ({
+      version: 1 as const,
+      id: record.id,
+      parentSessionId: sessionId,
+      transport: "pi-rpc" as const,
+      sequence: ++sequence,
+    });
     const update = (phase: RunUpdate["phase"], text?: string, raw?: RawPiRpc) => {
       this.pi.events.emit("multiagent:v1:run:update", {
-        version: 1,
-        id: record.id,
-        parentSessionId: sessionId,
-        transport: "pi-rpc",
-        sequence: ++sequence,
+        ...base(),
         phase,
         ...(text ? { progress: text } : {}),
         ...(raw ? { raw } : {}),
@@ -298,11 +320,7 @@ export class RunService {
           };
         }
         this.pi.events.emit("multiagent:v1:run:terminal", {
-          version: 1,
-          id: record.id,
-          parentSessionId: sessionId,
-          transport: "pi-rpc",
-          sequence: ++sequence,
+          ...base(),
           phase: "terminal",
           status,
           ...(record.outcome?.result !== undefined ? { result: record.outcome.result } : {}),
@@ -357,7 +375,7 @@ export class RunService {
   }
   async steer(sessionId: string, id: string, message: string) {
     const run = this.entry(sessionId, id);
-    if (!message || message.length > 65536)
+    if (!message || message.length > MAX_TEXT_LENGTH)
       throw new RunFailure("invalid_request", "Invalid steer message");
     if (run.record.status !== "running" || !run.control)
       throw new RunFailure("invalid_state", "Child is not running");

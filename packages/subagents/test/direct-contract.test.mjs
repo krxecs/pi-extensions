@@ -4,7 +4,11 @@ import { join } from "node:path";
 import * as pkg from "@pixt/subagents";
 import { Value } from "typebox/value";
 import { afterEach, expect, test } from "vitest";
-import { expectPiDifferential, differentialFixture as referenceFixture } from "./differential.mjs";
+import {
+  expectPiDifferential,
+  differentialFixture as referenceFixture,
+  toolSchemaShape,
+} from "./differential.mjs";
 
 const request = (requestId, method = "ping", params = {}) => ({
   version: 1,
@@ -264,14 +268,7 @@ test("direct tools expose only supported argument names and reject reference opt
     [...referenceFixture.toolArgumentGaps.piSpawn].sort(),
   );
   expect(nativeSpawn.required.sort()).toEqual(["profile", "prompt"]);
-  expect(
-    Object.fromEntries(
-      Object.entries(nativeSpawn.properties).map(([name, property]) => [
-        name,
-        `${property.type}${nativeSpawn.required.includes(name) ? "" : "?"}`,
-      ]),
-    ),
-  ).toEqual(referenceFixture.toolArgumentGaps.piSpawnTypes);
+  expect(toolSchemaShape(nativeSpawn)).toEqual(referenceFixture.toolArgumentGaps.piSpawnTypes);
   expect(
     Value.Check(spawn.parameters, {
       subagent_type: "coding",
