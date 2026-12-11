@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Value } from "typebox/value";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { expectPiDifferential } from "./differential.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 async function project(status = 200) {
@@ -159,6 +160,17 @@ for (const [status, expected] of [
             .map(({ value }) => value.phase),
         ).toEqual(["tool_start", "tool_update", "tool_end"]);
       }
+      if (expected === "failed")
+        expectPiDifferential(
+          "failure",
+          host.events,
+          {
+            status: result.details.status,
+            outcomeKind: result.details.outcome.kind,
+            errorCode: result.details.outcome.error?.code,
+          },
+          "observed",
+        );
     } finally {
       await fixture.close();
     }

@@ -5,7 +5,12 @@ import type { RunError } from "./transport.js";
 
 const object = <T extends Record<string, TSchema>>(properties: T) =>
   Type.Object(properties, { additionalProperties: false });
-const id = Type.String({ minLength: 1, maxLength: 256 });
+const ID_MAX_LENGTH = 256;
+// The reference get_subagent_result accepts seconds up to setTimeout's ceiling
+// (2,147,483.647); Pi caps here because RunService.wait rejects waits above
+// 3,600,000 ms. The narrower bound is a published gap, not parity.
+export const MAX_RESULT_TIMEOUT_SECONDS = 3_600;
+const id = Type.String({ minLength: 1, maxLength: ID_MAX_LENGTH });
 const text = Type.String({ minLength: 1, maxLength: 65536 });
 const timeout = Type.Integer({ minimum: 0, maximum: 3_600_000 });
 const spawnOptions = {
@@ -64,7 +69,9 @@ export const resultToolParams = Type.Union([
   object({
     agent_id: id,
     wait: Type.Optional(Type.Boolean()),
-    timeout: Type.Optional(Type.Number({ exclusiveMinimum: 0, maximum: 2_147_483_647 / 1000 })),
+    timeout: Type.Optional(
+      Type.Number({ exclusiveMinimum: 0, maximum: MAX_RESULT_TIMEOUT_SECONDS }),
+    ),
   }),
 ]);
 export const steerToolParams = Type.Union([
@@ -82,9 +89,8 @@ export type Params<M extends Method> = Static<(typeof methodParams)[M]>;
 export type Request = {
   [M in Method]: { version: 1; requestId: string; method: M; params: Params<M> };
 }[Method];
-export type ResumeResult =
-  | { kind: "resumed"; record: ChildRecord }
-  | { kind: "refused"; reason: string };
+// Both resume paths refuse: an ephemeral Pi RPC child session cannot be restored.
+export type ResumeResult = { kind: "refused"; reason: string };
 export type MethodResults = {
   ping: { contractVersion: 1; implementation: string };
   capabilities: ReturnType<typeof capabilities>;
@@ -114,7 +120,7 @@ export function capabilities(config: Config) {
       Object.keys(config.profiles).map((name) => [
         name,
         {
-          operations: ["spawn", "getRecord", "listAgents", "abort", "steer", "wait"] as const,
+          operations: profileOperations,
           overrides: ["description", "foreground"] as const,
           unsupported: {
             ...overrides,
@@ -132,10 +138,45 @@ export function capabilities(config: Config) {
   };
 }
 
+// Profiles support these methods over the direct bus; ping/capabilities are
+// host-level and resume is refused, so they are not profile operations.
+export const profileOperations = [
+  "spawn",
+  "getRecord",
+  "listAgents",
+  "abort",
+  "steer",
+  "wait",
+] as const satisfies readonly Method[];
+
 export function checked<S extends TSchema>(schema: S, value: unknown): Static<S> {
   if (!Value.Check(schema, value))
     throw new RunFailure("invalid_request", "Invalid request fields");
   return value;
+}
+
+export function parseJson<S extends TSchema>(schema: S, value: unknown): Static<S> {
+  validateJSON(value);
+  return checked(schema, value);
+}
+
+export type ResultToolCall = { id: string; timeoutMs: number | null };
+
+// The reference-shaped branch maps agent_id/wait/timeout onto the same wait
+// the native id/timeoutMs branch uses; null means wait until settlement.
+export function validateToolResult(value: unknown): ResultToolCall {
+  const params = parseJson(resultToolParams, value);
+  if (!("agent_id" in params)) return { id: params.id, timeoutMs: params.timeoutMs ?? 0 };
+  if (!params.wait) return { id: params.agent_id, timeoutMs: 0 };
+  return {
+    id: params.agent_id,
+    timeoutMs: params.timeout === undefined ? null : Math.ceil(params.timeout * 1000),
+  };
+}
+
+export function validateToolSteer(value: unknown) {
+  const params = parseJson(steerToolParams, value);
+  return "agent_id" in params ? { id: params.agent_id, message: params.message } : params;
 }
 
 export function rejectOptions(value: Record<string, unknown>, options: readonly string[]) {
@@ -175,7 +216,7 @@ export function runError(cause: unknown): RunError {
 }
 
 export function safeId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 256;
+  return typeof value === "string" && value.length > 0 && value.length <= ID_MAX_LENGTH;
 }
 
 // Inspect own data only: callers on the in-process bus can send values JSON cannot represent.

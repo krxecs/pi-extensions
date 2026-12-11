@@ -1,13 +1,15 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  checked,
   methodParams,
+  parseJson,
   resultToolParams,
   runError,
   spawnToolParams,
   steerToolParams,
   validateJSON,
+  validateToolResult,
   validateToolSpawn,
+  validateToolSteer,
 } from "./contract.js";
 import { claimRequestBus, subscribeRequests } from "./event-api.js";
 import { publishFacade } from "./facade.js";
@@ -93,15 +95,8 @@ function registerTools(
     parameters: resultToolParams,
     execute(_id, input, signal, _onUpdate, ctx) {
       return toolResult(() => {
-        validateJSON(input);
-        const params = checked(resultToolParams, input);
-        const parent = session(ctx);
-        if ("agent_id" in params) {
-          if (!params.wait) return service.wait(parent, [params.agent_id], 0, signal);
-          const timeout = params.timeout === undefined ? null : Math.ceil(params.timeout * 1000);
-          return service.wait(parent, [params.agent_id], timeout, signal);
-        }
-        return service.wait(parent, [params.id], params.timeoutMs ?? 0, signal);
+        const { id, timeoutMs } = validateToolResult(input);
+        return service.wait(session(ctx), [id], { timeoutMs, signal });
       });
     },
   });
@@ -112,10 +107,8 @@ function registerTools(
     parameters: steerToolParams,
     execute(_id, input, _signal, _onUpdate, ctx) {
       return toolResult(() => {
-        validateJSON(input);
-        const params = checked(steerToolParams, input);
-        const id = "agent_id" in params ? params.agent_id : params.id;
-        return service.steer(session(ctx), id, params.message);
+        const { id, message } = validateToolSteer(input);
+        return service.steer(session(ctx), id, message);
       });
     },
   });
@@ -125,10 +118,7 @@ function registerTools(
     description: "Request cancellation of a child.",
     parameters: methodParams.abort,
     execute(_id, input, _signal, _onUpdate, ctx) {
-      return toolResult(() => {
-        validateJSON(input);
-        return service.abort(session(ctx), checked(methodParams.abort, input).id);
-      });
+      return toolResult(() => service.abort(session(ctx), parseJson(methodParams.abort, input).id));
     },
   });
 }
@@ -166,6 +156,10 @@ export function createSubagentsExtension(config: Config) {
         });
       return id;
     };
+    // Tools resolve the parent from their own call context; the request bus and
+    // facade resolve the cached active session (parent below). The two can only
+    // diverge when a tool executes outside the active session, which Pi does not
+    // do: tool calls are dispatched by the session whose runtime issued them.
     const parent = () => {
       try {
         if (active && active.ctx.sessionManager.getSessionId() === active.id) return active;

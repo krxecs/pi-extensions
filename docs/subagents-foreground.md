@@ -16,6 +16,6 @@ Run `pnpm --filter @pixt/subagents test`; its test script builds the current sou
 | Direct overrides | Explicitly unsupported | No per-spawn model, thinking, turn, deadline, executable, cwd or tool override. |
 | `multiagent:v1:run:*` | Supported for direct runs | Live update and terminal events; no durable replay. |
 | `multiagent:v1:request/reply` | Supported for direct runs | See the [native contract](../packages/subagents/README.md#parent-event-api) for parameters, limits, and explicit refusals. |
-| Reference `subagents:*` | Absent | [Pinned differential fixture](../packages/subagents/test/fixtures/reference-25.0.5-events.json) compares source-level reference traces with Pi scenario outcomes, including separate-process active-run restore; no channel parity is verified. |
+| Reference `subagents:*` | Absent | [Pinned differential fixture](../packages/subagents/test/fixtures/reference-25.0.5-events.json) compares source-level reference traces, reference tool schemas, and Pi scenario outcomes, including a separate-process active-run restore and an observed real-Pi failure terminal; no channel parity is verified. |
 
 The direct contract is only part of the #11 release gate. Workflow journals, ultracode, and reference parity are separate work.

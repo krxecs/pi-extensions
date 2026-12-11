@@ -15,7 +15,7 @@
   "pi": { "extensions": ["./src/index.ts"] },
   "scripts": {
     "build": "tsdown",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p test/tsconfig.json",
     "test": "pnpm build && tsc -p test/tsconfig.json && vitest run"
   },
   "peerDependencies": {

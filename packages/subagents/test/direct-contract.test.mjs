@@ -315,17 +315,18 @@ test("direct tools expose only supported argument names and reject reference opt
   ).toBe("invalid_request");
 });
 
-test("reference-shaped result timeout rejects zero and follows the pinned upper bound", async () => {
+test("reference-shaped result timeout rejects zero and follows the capped upper bound", async () => {
   const h = host();
   const get = h.tools.get("get_subagent_result");
-  const max = 2_147_483_647 / 1000;
+  const referenceCeiling = 2_147_483_647 / 1000;
   for (const [timeout, valid] of [
     [0, false],
     [-0.1, false],
     [0.001, true],
     [3600, true],
-    [max, true],
-    [max + 0.001, false],
+    [3600.001, false],
+    // The reference accepts this ceiling; Pi's narrower bound is a published gap.
+    [referenceCeiling, false],
   ]) {
     const params = { agent_id: "missing", wait: true, timeout };
     expect(Value.Check(get.parameters, params), `timeout ${timeout}`).toBe(valid);
@@ -364,6 +365,21 @@ test("reference-shaped tool arguments can start and retrieve a direct run", asyn
         h.ctx,
       );
     expect(retrieval.details).toMatchObject({
+      timedOut: false,
+      records: [{ id, status: "completed" }],
+    });
+    // The capped upper bound executes against a settled run: validation alone
+    // would not prove the handler accepts what the schema allows.
+    const boundary = await h.tools
+      .get("get_subagent_result")
+      .execute(
+        "reference-boundary",
+        { agent_id: id, wait: true, timeout: 3600 },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+    expect(boundary.details).toMatchObject({
       timedOut: false,
       records: [{ id, status: "completed" }],
     });
@@ -492,6 +508,17 @@ test("reference compatibility fixture stays pinned and all unverified channels r
   expect(new Set(channels).size).toBe(channels.length);
   expect(channels).toContain("subagents:child:disposed");
   expect(channels).toContain("subagents:settings_changed");
+  expect(Object.keys(referenceFixture.channelTraces)).toEqual([
+    "resume",
+    "update",
+    "compacted",
+    "settings",
+    "steerBuffered",
+  ]);
+  expect(referenceFixture.piEvidence.failure).toMatchObject({
+    crashed: { outcomeKind: "uncertain" },
+    observed: { outcomeKind: "observed" },
+  });
 
   const h = host();
   await h.start();
@@ -516,11 +543,16 @@ test("an abnormal child exit after settlement does not emit a successful termina
       error: { code: "transport_lost" },
     });
     expect(terminal[0].value).not.toHaveProperty("result");
-    expectPiDifferential("failure", h.emitted.slice(scenarioStart), {
-      status: terminal[0].value.status,
-      outcomeKind: h.replies().at(-1).result.records[0].outcome.kind,
-      errorCode: terminal[0].value.error.code,
-    });
+    expectPiDifferential(
+      "failure",
+      h.emitted.slice(scenarioStart),
+      {
+        status: terminal[0].value.status,
+        outcomeKind: h.replies().at(-1).result.records[0].outcome.kind,
+        errorCode: terminal[0].value.error.code,
+      },
+      "crashed",
+    );
   } finally {
     await close();
   }

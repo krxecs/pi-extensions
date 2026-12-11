@@ -6,7 +6,9 @@
     "src/tools/steer-tool.ts",
     "src/handlers/lifecycle.ts",
     "src/lifecycle/child-lifecycle.ts",
-    "src/tools/agent-tool.ts"
+    "src/tools/agent-tool.ts",
+    "src/tools/get-result-tool.ts",
+    "src/settings.ts"
   ],
   "verifiedChannels": [],
   "notEmitted": [
@@ -192,7 +194,10 @@
   "requiredBeforeAnyFutureClaim": ["success", "failure", "abort", "steer", "restart"],
   "piEvidence": {
     "success": { "status": "completed", "outcomeKind": "observed" },
-    "failure": { "status": "failed", "outcomeKind": "uncertain", "errorCode": "transport_lost" },
+    "failure": {
+      "crashed": { "status": "failed", "outcomeKind": "uncertain", "errorCode": "transport_lost" },
+      "observed": { "status": "failed", "outcomeKind": "observed", "errorCode": "result_invalid" }
+    },
     "abort": { "status": "stopped", "outcomeKind": "uncertain" },
     "steer": {
       "accepted": {
@@ -211,6 +216,89 @@
     "restart": { "status": "interrupted", "outcomeKind": "uncertain", "resumeKind": "refused" }
   },
   "referenceRejectedSteerEvents": [],
+  "channelTraces": {
+    "resume": {
+      "meaning": "a settled agent begins another run and terminates on the resumed channel",
+      "events": [
+        {
+          "channel": "subagents:resuming",
+          "data": { "id": "fixture-1", "type": "coding", "description": "fixture task" }
+        },
+        {
+          "channel": "subagents:resumed",
+          "data": {
+            "id": "fixture-1",
+            "type": "coding",
+            "description": "fixture task",
+            "result": "done",
+            "error": { "$undefined": true },
+            "status": "completed",
+            "turnBudget": { "$undefined": true },
+            "toolUses": 2,
+            "durationMs": 250,
+            "tokens": { "input": 11, "output": 7, "total": 20 }
+          }
+        }
+      ]
+    },
+    "update": {
+      "meaning": "a running child sends its parent a message",
+      "events": [
+        {
+          "channel": "subagents:update",
+          "data": {
+            "id": "fixture-1",
+            "type": "coding",
+            "description": "fixture task",
+            "message": "halfway there"
+          }
+        }
+      ]
+    },
+    "compacted": {
+      "meaning": "a child session compacts with reason, token count, and preserved counter",
+      "events": [
+        {
+          "channel": "subagents:compacted",
+          "data": {
+            "id": "fixture-1",
+            "type": "coding",
+            "description": "fixture task",
+            "reason": "threshold",
+            "tokensBefore": 150000,
+            "compactionCount": 1
+          }
+        }
+      ]
+    },
+    "settings": {
+      "meaning": "settings load from disk on empty directories, then a toggle persists a snapshot",
+      "events": [
+        { "channel": "subagents:settings_loaded", "data": { "settings": {} } },
+        {
+          "channel": "subagents:settings_changed",
+          "data": {
+            "settings": {
+              "maxConcurrent": 4,
+              "defaultMaxTurns": 0,
+              "wrapUpTurns": 2,
+              "consumedSessionRetentionMinutes": 10,
+              "unconsumedSessionRetentionMinutes": 720,
+              "abortAllOnInterrupt": true,
+              "midRunUpdates": false
+            },
+            "persisted": true
+          }
+        }
+      ]
+    },
+    "steerBuffered": {
+      "meaning": "a buffered steer emits the same steered event as a delivered steer",
+      "events": [
+        { "channel": "subagents:steered", "data": { "id": "fixture-1", "message": "queue it" } }
+      ]
+    }
+  },
   "referenceTraces": {
     "success": {
       "meaning": "background agent created, initially started, then completed successfully",
@@ -416,7 +504,14 @@
       "foreground": "boolean?"
     },
     "referenceGetResult": ["agent_id", "wait?", "timeout?", "verbose?"],
+    "referenceGetResultTypes": {
+      "agent_id": "string",
+      "wait": "boolean?",
+      "verbose": "boolean?",
+      "timeout": "number?"
+    },
     "referenceSteer": ["agent_id", "message"],
+    "referenceSteerTypes": { "agent_id": "string", "message": "string" },
     "piOnlyArguments": ["profile", "foreground", "timeoutMs"],
     "referenceOptionsNotSupported": [
       "max_turns",
@@ -428,6 +523,7 @@
     ],
     "notes": [
       "timeout uses seconds on reference get_subagent_result and milliseconds on Pi get_subagent_result",
+      "Pi caps the reference-shaped timeout at 3600 seconds (its wait limit); the reference accepts up to 2,147,483.647 seconds",
       "reference agent definitions and resume behavior are not provided by Pi profiles",
       "imports and service facade types are not drop-in compatible"
     ]

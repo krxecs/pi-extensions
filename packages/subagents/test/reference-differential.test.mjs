@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { expect, test } from "vitest";
 
 const referenceEntry = new URL(import.meta.resolve("@gotgenes/pi-subagents"));
@@ -7,6 +9,7 @@ const { SubagentEventsObserver } = await import(
 );
 const { SteerTool } = await import(new URL("../tools/steer-tool.ts", referenceEntry));
 const { GetResultTool } = await import(new URL("../tools/get-result-tool.ts", referenceEntry));
+const { SettingsManager } = await import(new URL("../settings.ts", referenceEntry));
 const { SessionLifecycleHandler } = await import(
   new URL("../handlers/lifecycle.ts", referenceEntry)
 );
@@ -124,6 +127,55 @@ async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
   return events;
 }
 
+async function captureChannelTrace(scenario) {
+  const events = [];
+  const record = makeRecord();
+  switch (scenario) {
+    case "resume": {
+      const observer = observerFor(events);
+      observer.onSubagentRunStarted(record, "resume");
+      observer.onSubagentRunFinished(record, "resume");
+      break;
+    }
+    case "update":
+      observerFor(events).onSubagentUpdate(record, "halfway there");
+      break;
+    case "compacted":
+      observerFor(events).onSubagentCompacted(makeRecord({ compactionCount: 1 }), {
+        reason: "threshold",
+        tokensBefore: 150000,
+      });
+      break;
+    case "settings": {
+      const directory = await mkdtemp(path.join(tmpdir(), "settings-"));
+      try {
+        const manager = new SettingsManager({
+          emit: (channel, data) => events.push({ channel, data }),
+          cwd: directory,
+          agentDir: path.join(directory, "agent"),
+        });
+        manager.load();
+        manager.toggleMidRunUpdates();
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+      break;
+    }
+    case "steerBuffered": {
+      const steerTool = new SteerTool(
+        { getRecord: () => record },
+        { emit: (channel, data) => events.push({ channel, data }) },
+      );
+      record.steer = async () => ({ kind: "buffered" });
+      await steerTool.execute("fixture-call", { agent_id: record.id, message: "queue it" });
+      break;
+    }
+    default:
+      throw new Error(`Unknown channel trace scenario: ${scenario}`);
+  }
+  return events;
+}
+
 function normalize(value) {
   if (value === undefined) return { $undefined: true };
   if (Array.isArray(value)) return value.map(normalize);
@@ -175,6 +227,37 @@ test("pinned reference result timeout rejects zero and accepts the timer boundar
     if (valid)
       expect((await call).content[0].text, `timeout ${timeout}`).toMatch(/Agent not found/);
     else await expect(call, `timeout ${timeout}`).rejects.toThrow(/Invalid timeout/);
+  }
+});
+
+test("pinned reference result and steer tool schemas match the checked-in argument inventory", () => {
+  const shape = (tool) =>
+    Object.fromEntries(
+      Object.entries(tool.parameters.properties).map(([name, property]) => [
+        name,
+        `${property.type}${tool.parameters.required?.includes(name) ? "" : "?"}`,
+      ]),
+    );
+  const get = new GetResultTool({ getRecord: () => undefined }, {}).toToolDefinition();
+  const steer = new SteerTool(
+    { getRecord: () => undefined },
+    { emit: () => {} },
+  ).toToolDefinition();
+  expect(shape(get)).toEqual(fixture.toolArgumentGaps.referenceGetResultTypes);
+  expect(shape(steer)).toEqual(fixture.toolArgumentGaps.referenceSteerTypes);
+});
+
+test("pinned reference emits the checked-in traces for the remaining reference channels", async () => {
+  const traces = fixture.channelTraces;
+  expect(Object.keys(traces)).toEqual([
+    "resume",
+    "update",
+    "compacted",
+    "settings",
+    "steerBuffered",
+  ]);
+  for (const [scenario, trace] of Object.entries(traces)) {
+    expect(normalize(await captureChannelTrace(scenario)), scenario).toEqual(trace.events);
   }
 });
 

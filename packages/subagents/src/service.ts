@@ -22,25 +22,14 @@ export type ChildRecord = {
   outcome?: Outcome;
 };
 type StoredRecord = ChildRecord & { locator: { cwd: string; cliPath?: string } };
-const snapshot = ({
-  id,
-  profile,
-  parentSessionId,
-  status,
-  createdAt,
-  updatedAt,
-  restoration,
-  outcome,
-}: StoredRecord): ChildRecord => ({
-  id,
-  profile,
-  parentSessionId,
-  status,
-  createdAt,
-  updatedAt,
-  restoration: { eligible: false, reason: restoration.reason },
-  ...(outcome ? { outcome: structuredClone(outcome) } : {}),
-});
+const snapshot = (record: StoredRecord): ChildRecord => {
+  const { locator, restoration, outcome, ...rest } = record;
+  return {
+    ...rest,
+    restoration: { eligible: false, reason: restoration.reason },
+    ...(outcome ? { outcome: structuredClone(outcome) } : {}),
+  };
+};
 
 type RunEventBase = {
   version: 1;
@@ -326,8 +315,7 @@ export class RunService {
   async wait(
     sessionId: string,
     ids?: string[],
-    timeoutMs: number | null = 30_000,
-    signal?: AbortSignal,
+    { timeoutMs = 30_000, signal }: { timeoutMs?: number | null; signal?: AbortSignal } = {},
   ) {
     if (
       timeoutMs !== null &&
