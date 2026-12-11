@@ -412,29 +412,67 @@ test("serialized UTF-8 result is bounded without silently truncating non-ASCII t
   }
 });
 
-test("exited child with inherited open pipes cannot hold a slot forever", {
-  timeout: 8000,
-}, async () => {
-  const fixture = await scriptedHost(
-    `const {spawn}=require('node:child_process'); process.stdin.on('data', d => { const r=JSON.parse(d.toString()); const records=r.type==='get_state'?[{type:'response',id:r.id,command:r.type,success:true,data:{}}]:[{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}},{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}},{type:'agent_settled'}]; process.stdout.write(records.map(JSON.stringify).join('\\n')+'\\n'); if(r.type==='prompt') { spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:['ignore','inherit','inherit']}).unref(); process.stdin.resume(); } });`,
-    { childSlots: 1 },
-  );
-  try {
-    const started = Date.now();
-    const first = await fixture.host.run();
-    assert.ok(Date.now() - started < 3000, "cleanup must not wait for descendant pipes");
-    assert.equal(first.details.outcome.kind, "observed");
-    assert.equal(first.details.outcome.result, "OK");
-    const second = await fixture.host.run();
-    assert.notEqual(second.details.error?.code, "capacity_exceeded");
-    assert.equal(
-      fixture.host.events.filter(({ channel }) => channel.endsWith(":terminal")).length,
-      2,
+for (const { name, settled, inheritedPipes, deadline, kind, code } of [
+  { name: "settled with closed pipes", settled: true, inheritedPipes: false, kind: "observed" },
+  { name: "settled with inherited pipes", settled: true, inheritedPipes: true, kind: "observed" },
+  {
+    name: "unsettled with closed pipes",
+    settled: false,
+    inheritedPipes: false,
+    kind: "uncertain",
+    code: "transport_lost",
+  },
+  {
+    name: "unsettled with inherited pipes",
+    settled: false,
+    inheritedPipes: true,
+    kind: "uncertain",
+    code: "transport_lost",
+  },
+  {
+    name: "deadline with inherited pipes",
+    settled: false,
+    inheritedPipes: true,
+    deadline: true,
+    kind: "uncertain",
+    code: "deadline_exceeded",
+  },
+]) {
+  test(`settlement and cleanup: ${name}`, { timeout: 8000 }, async () => {
+    const fixture = await scriptedHost(
+      `const {spawn}=require('node:child_process');
+      process.stdin.on('data', d => {
+        const r=JSON.parse(d.toString());
+        if(r.type==='get_state') {
+          process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:{}})+'\\n');
+          return;
+        }
+        if(${inheritedPipes}) spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:['ignore','inherit','inherit']}).unref();
+        const records=[{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}}];
+        if(${settled}) records.push({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}},{type:'agent_settled'});
+        process.stdout.write(records.map(JSON.stringify).join('\\n')+'\\n',()=>{
+          if(!${settled} && !${Boolean(deadline)}) process.exit(0);
+        });
+        if(${Boolean(deadline)}) setInterval(()=>{},10000);
+      });`,
+      { childSlots: 1, ...(deadline ? { timeoutMs: 200 } : {}) },
     );
-  } finally {
-    await fixture.close();
-  }
-});
+    try {
+      const started = Date.now();
+      const first = await fixture.host.run();
+      assert.ok(Date.now() - started < 3000, "cleanup must not wait for inherited pipes");
+      assert.equal(first.details.outcome.kind, kind);
+      assert.equal(first.details.outcome.error?.code, code);
+      assert.equal(first.details.outcome.result, settled ? "OK" : undefined);
+      if (settled && inheritedPipes) {
+        const second = await fixture.host.run();
+        assert.notEqual(second.details.error?.code, "capacity_exceeded");
+      }
+    } finally {
+      await fixture.close();
+    }
+  });
+}
 
 test("deadline survives forced shutdown and the owned child is reaped", {
   timeout: 8000,
