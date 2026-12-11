@@ -16,7 +16,7 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
-    "test": "pnpm build && vitest run"
+    "test": "pnpm build && tsc -p test/tsconfig.json && vitest run"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

@@ -1,0 +1,221 @@
+import { type Static, type TSchema, Type } from "typebox";
+import { Value } from "typebox/value";
+import { type ChildRecord, type Config, RunFailure } from "./service.js";
+import type { RunError } from "./transport.js";
+
+const object = <T extends Record<string, TSchema>>(properties: T) =>
+  Type.Object(properties, { additionalProperties: false });
+const id = Type.String({ minLength: 1, maxLength: 256 });
+const text = Type.String({ minLength: 1, maxLength: 65536 });
+const timeout = Type.Integer({ minimum: 0, maximum: 3_600_000 });
+const spawnOptions = {
+  description: Type.Optional(Type.String({ maxLength: 1024 })),
+  foreground: Type.Optional(Type.Boolean()),
+};
+const overrides = {
+  model: "Per-spawn model selection is not verified on Pi 1.7.0",
+  thinking: "Per-spawn thinking selection is not verified on Pi 1.7.0",
+  maxTurns: "Transport cannot enforce a turn count",
+  timeoutMs: "Per-spawn deadline override is not supported",
+};
+export const emptyParams = object({});
+export const methodParams = {
+  ping: emptyParams,
+  capabilities: emptyParams,
+  spawn: object({
+    profile: id,
+    prompt: text,
+    ...spawnOptions,
+    model: Type.Optional(id),
+    thinking: Type.Optional(
+      Type.Union([
+        Type.Literal("off"),
+        Type.Literal("minimal"),
+        Type.Literal("low"),
+        Type.Literal("medium"),
+        Type.Literal("high"),
+        Type.Literal("xhigh"),
+      ]),
+    ),
+    maxTurns: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 3_600_000 })),
+  }),
+  getRecord: object({ id }),
+  listAgents: emptyParams,
+  abort: object({ id }),
+  steer: object({ id, message: text }),
+  resume: object({ id, prompt: text }),
+  wait: object({
+    ids: Type.Optional(Type.Array(id, { maxItems: 64 })),
+    timeoutMs: Type.Optional(timeout),
+  }),
+};
+export const spawnToolParams = Type.Union([
+  object({ profile: id, prompt: text, ...spawnOptions }),
+  object({
+    subagent_type: id,
+    prompt: text,
+    description: Type.String({ maxLength: 1024 }),
+    run_in_background: Type.Optional(Type.Boolean()),
+  }),
+]);
+export const resultToolParams = Type.Union([
+  object({ id, timeoutMs: Type.Optional(timeout) }),
+  object({
+    agent_id: id,
+    wait: Type.Optional(Type.Boolean()),
+    timeout: Type.Optional(Type.Number({ minimum: 0, maximum: 3600 })),
+  }),
+]);
+export const steerToolParams = Type.Union([
+  methodParams.steer,
+  object({ agent_id: id, message: text }),
+]);
+export const requestEnvelope = object({
+  version: Type.Integer(),
+  requestId: id,
+  method: id,
+  params: Type.Record(Type.String(), Type.Unknown()),
+});
+export type Method = keyof typeof methodParams;
+export type Params<M extends Method> = Static<(typeof methodParams)[M]>;
+export type Request = {
+  [M in Method]: { version: 1; requestId: string; method: M; params: Params<M> };
+}[Method];
+export type ResumeResult =
+  | { kind: "resumed"; record: ChildRecord }
+  | { kind: "refused"; reason: string };
+export type MethodResults = {
+  ping: { contractVersion: 1; implementation: string };
+  capabilities: ReturnType<typeof capabilities>;
+  spawn: { id: string; record: ChildRecord };
+  getRecord: ChildRecord;
+  listAgents: { records: ChildRecord[] };
+  abort: { accepted: boolean; record: ChildRecord };
+  steer: { accepted: boolean };
+  resume: ResumeResult;
+  wait: { timedOut: boolean; records: ChildRecord[] };
+};
+export type Reply =
+  | {
+      [M in Method]: {
+        version: 1;
+        requestId: string;
+        method: M;
+        ok: true;
+        result: MethodResults[M];
+      };
+    }[Method]
+  | { version: 1; requestId: string; method: string; ok: false; error: RunError };
+
+export function capabilities(config: Config) {
+  return {
+    profiles: Object.fromEntries(
+      Object.keys(config.profiles).map((name) => [
+        name,
+        {
+          operations: ["spawn", "getRecord", "listAgents", "abort", "steer", "wait"] as const,
+          overrides: ["description", "foreground"] as const,
+          unsupported: {
+            ...overrides,
+            resume: "Ephemeral Pi RPC child session cannot be restored",
+            cwd: "Workspace is fixed by the trusted profile",
+            tools: "Tool selection is fixed by the trusted profile",
+            inheritContext: "Parent context inheritance is not supported",
+            bypassQueue: "Direct calls reject at capacity",
+            workspaceProvider: "Workspace is fixed by the trusted profile",
+          },
+          referenceEvents: [] as const,
+        },
+      ]),
+    ),
+  };
+}
+
+export function checked<S extends TSchema>(schema: S, value: unknown): Static<S> {
+  if (!Value.Check(schema, value))
+    throw new RunFailure("invalid_request", "Invalid request fields");
+  return value;
+}
+
+export function rejectOptions(value: Record<string, unknown>, options: readonly string[]) {
+  const unsupported = options.find((key) => Object.hasOwn(value, key));
+  if (unsupported)
+    throw new RunFailure("unsupported_capability", `Unsupported option: ${unsupported}`);
+}
+
+export function validateToolSpawn(value: unknown) {
+  try {
+    const params = checked(spawnToolParams, value);
+    return "subagent_type" in params
+      ? {
+          profile: params.subagent_type,
+          prompt: params.prompt,
+          description: params.description,
+          foreground: params.run_in_background !== true,
+        }
+      : params;
+  } catch {
+    // Preserve the explicit refusal for the old native tool overrides.
+    validateSpawn(value);
+    throw new RunFailure("invalid_request", "Invalid tool arguments");
+  }
+}
+
+export function validateSpawn(value: unknown) {
+  const params = checked(methodParams.spawn, value);
+  rejectOptions(params, Object.keys(overrides));
+  return params;
+}
+
+export function runError(cause: unknown): RunError {
+  return cause instanceof RunFailure
+    ? { code: cause.code, message: cause.message }
+    : { code: "internal_error", message: "Direct subagent operation failed" };
+}
+
+export function safeId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256;
+}
+
+// Inspect own data only: callers on the in-process bus can send values JSON cannot represent.
+export function correlationField(value: unknown, key: "requestId" | "method"): string | undefined {
+  const field: unknown =
+    value && typeof value === "object"
+      ? Object.getOwnPropertyDescriptor(value, key)?.value
+      : undefined;
+  return safeId(field) ? field : undefined;
+}
+export function validateJSON(value: unknown) {
+  let budget = 512 * 1024;
+  const visit = (item: unknown, depth: number): boolean => {
+    if (--budget < 0 || depth > 8) return false;
+    if (typeof item === "string") {
+      budget -= Buffer.byteLength(item);
+      return budget >= 0;
+    }
+    if (typeof item === "number")
+      return Number.isFinite(item) && (!Number.isInteger(item) || Number.isSafeInteger(item));
+    if (item === null || typeof item === "boolean") return true;
+    if (!item || typeof item !== "object") return false;
+    const array = Array.isArray(item);
+    const proto = Object.getPrototypeOf(item);
+    if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
+      return false;
+    const keys = Reflect.ownKeys(item);
+    if (array && keys.length !== item.length + 1) return false;
+    return keys.every((key, index) => {
+      if (array && key === "length") return true;
+      if (typeof key !== "string" || (array && key !== String(index))) return false;
+      const field = Object.getOwnPropertyDescriptor(item, key);
+      return (
+        !!field?.enumerable &&
+        "value" in field &&
+        visit(key, depth + 1) &&
+        visit(field.value, depth + 1)
+      );
+    });
+  };
+  if (!visit(value, 0) || Buffer.byteLength(JSON.stringify(value)) > 512 * 1024)
+    throw new RunFailure("invalid_request", "Expected a JSON payload of at most 512 KiB");
+}

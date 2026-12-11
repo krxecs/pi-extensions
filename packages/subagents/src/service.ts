@@ -5,6 +5,8 @@ import {
   type ChildControl,
   type Outcome,
   type Profile,
+  type Progress,
+  type RawPiRpc,
   type RunError,
   runChild,
 } from "./transport.js";
@@ -14,12 +16,52 @@ export type ChildRecord = {
   profile: string;
   parentSessionId: string;
   status: "starting" | "running" | "completed" | "failed" | "stopping" | "stopped" | "interrupted";
-  locator: { cwd: string; cliPath?: string };
   createdAt: string;
   updatedAt: string;
   restoration: { eligible: false; reason: string };
   outcome?: Outcome;
 };
+type StoredRecord = ChildRecord & { locator: { cwd: string; cliPath?: string } };
+const snapshot = ({
+  id,
+  profile,
+  parentSessionId,
+  status,
+  createdAt,
+  updatedAt,
+  restoration,
+  outcome,
+}: StoredRecord): ChildRecord => ({
+  id,
+  profile,
+  parentSessionId,
+  status,
+  createdAt,
+  updatedAt,
+  restoration: { eligible: false, reason: restoration.reason },
+  ...(outcome ? { outcome: structuredClone(outcome) } : {}),
+});
+
+type RunEventBase = {
+  version: 1;
+  id: string;
+  parentSessionId: string;
+  transport: "pi-rpc";
+  sequence: number;
+};
+export type RunUpdate = RunEventBase & {
+  phase: "starting" | Progress["phase"];
+  progress?: string;
+  raw?: RawPiRpc;
+};
+export type RunTerminal = RunEventBase & {
+  phase: "terminal";
+  status: "completed" | "failed" | "stopped";
+  result?: string;
+  error?: RunError;
+  capabilities: { referenceEvents: readonly [] };
+};
+
 export type Config = {
   profiles: Record<string, Profile>;
   childSlots?: number;
@@ -36,7 +78,7 @@ export class RunFailure extends Error {
   }
 }
 type Running = {
-  record: ChildRecord;
+  record: StoredRecord;
   controller: AbortController;
   control?: ChildControl;
   done: Promise<void>;
@@ -47,9 +89,9 @@ type SessionStore = {
   getEntries(): Array<{ type?: string; customType?: string; data?: unknown }>;
   appendCustomEntry(customType: string, data?: unknown): string;
 };
-const isChildRecord = (value: unknown): value is ChildRecord => {
+const isChildRecord = (value: unknown): value is StoredRecord => {
   if (!value || typeof value !== "object") return false;
-  const record = value as Partial<ChildRecord>;
+  const record = value as Partial<StoredRecord>;
   return (
     typeof record.id === "string" &&
     typeof record.profile === "string" &&
@@ -66,6 +108,9 @@ const isChildRecord = (value: unknown): value is ChildRecord => {
     typeof record.restoration.reason === "string"
   );
 };
+const isActive = ({ status }: ChildRecord) =>
+  status === "starting" || status === "running" || status === "stopping";
+
 export class RunService {
   private runs = new Map<string, Map<string, Running>>();
   private stores = new Map<string, SessionStore>();
@@ -80,7 +125,7 @@ export class RunService {
     this.stores.set(sessionId, store);
     if (this.loaded.has(sessionId)) return;
     this.loaded.add(sessionId);
-    const latest = new Map<string, ChildRecord>();
+    const latest = new Map<string, StoredRecord>();
     const cutoff = Date.now() - (this.config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS);
     for (const entry of store.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== RECORD_ENTRY) continue;
@@ -91,7 +136,7 @@ export class RunService {
     for (const source of latest.values()) {
       if (Date.parse(source.updatedAt) < cutoff) continue;
       const record = { ...source };
-      if (["starting", "running", "stopping"].includes(record.status)) {
+      if (isActive(record)) {
         record.status = "interrupted";
         record.outcome = {
           kind: "uncertain",
@@ -111,7 +156,7 @@ export class RunService {
       });
     }
   }
-  private persist(sessionId: string, record: ChildRecord) {
+  private persist(sessionId: string, record: StoredRecord) {
     this.stores.get(sessionId)?.appendCustomEntry(RECORD_ENTRY, { ...record });
   }
   private session(id: string) {
@@ -122,8 +167,18 @@ export class RunService {
     }
     return runs;
   }
+  hasRunning(sessionId: string): boolean {
+    return [...this.session(sessionId).values()].some(({ record }) => isActive(record));
+  }
+  async shutdown(): Promise<void> {
+    const active = [...this.runs.values()].flatMap((runs) =>
+      [...runs.values()].filter(({ record }) => isActive(record)),
+    );
+    for (const run of active) this.abort(run.record.parentSessionId, run.record.id);
+    await Promise.allSettled(active.map(({ done }) => done));
+  }
   private isExpired(record: ChildRecord): boolean {
-    if (["starting", "running", "stopping"].includes(record.status)) return false;
+    if (isActive(record)) return false;
     const ttl = this.config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS;
     return Date.parse(record.updatedAt) < Date.now() - ttl;
   }
@@ -143,20 +198,19 @@ export class RunService {
     return run;
   }
   getRecord(sessionId: string, id: string): ChildRecord {
-    return { ...this.entry(sessionId, id).record };
+    return snapshot(this.entry(sessionId, id).record);
   }
   resumeRefusal(sessionId: string, id: string): string {
     const { record } = this.entry(sessionId, id);
-    if (!this.config.profiles[record.profile])
+    if (!Object.hasOwn(this.config.profiles, record.profile))
       return `Profile '${record.profile}' is not configured`;
-    if (!existsSync(record.locator.cwd))
-      return `Original workspace is missing: ${record.locator.cwd}`;
+    if (!existsSync(record.locator.cwd)) return "Original workspace is missing";
     if (!record.restoration.eligible) return record.restoration.reason;
     return "Pi RPC session restoration is not supported";
   }
   listAgents(sessionId: string): ChildRecord[] {
     this.purgeExpired(sessionId);
-    return [...this.session(sessionId).values()].reverse().map(({ record }) => ({ ...record }));
+    return [...this.session(sessionId).values()].reverse().map(({ record }) => snapshot(record));
   }
   spawn(
     sessionId: string,
@@ -165,13 +219,15 @@ export class RunService {
     onUpdate?: (phase: string, text?: string, record?: ChildRecord) => void,
   ) {
     if (!sessionId) throw new RunFailure("invalid_state", "No active parent session");
-    const profile = this.config.profiles[profileName];
+    const profile = Object.hasOwn(this.config.profiles, profileName)
+      ? this.config.profiles[profileName]
+      : undefined;
     if (!profile) throw new RunFailure("invalid_request", "Unknown profile");
     if (!prompt || prompt.length > 65536) throw new RunFailure("invalid_request", "Invalid prompt");
     if (this.active >= (this.config.childSlots ?? 4))
       throw new RunFailure("capacity_exceeded", "All child slots are occupied");
     const now = new Date().toISOString();
-    const record: ChildRecord = {
+    const record: StoredRecord = {
       id: randomUUID(),
       profile: profileName,
       parentSessionId: sessionId,
@@ -183,7 +239,7 @@ export class RunService {
     };
     const controller = new AbortController();
     let sequence = 0;
-    const update = (phase: string, text?: string) => {
+    const update = (phase: RunUpdate["phase"], text?: string, raw?: RawPiRpc) => {
       this.pi.events.emit("multiagent:v1:run:update", {
         version: 1,
         id: record.id,
@@ -192,16 +248,22 @@ export class RunService {
         sequence: ++sequence,
         phase,
         ...(text ? { progress: text } : {}),
-      });
-      onUpdate?.(phase, text, { ...record });
+        ...(raw ? { raw } : {}),
+      } satisfies RunUpdate);
+      try {
+        onUpdate?.(phase, text, snapshot(record));
+      } catch {
+        // A model-tool observer cannot stop the child.
+      }
     };
     const run: Running = { record, controller, done: Promise.resolve() };
-    this.session(sessionId).set(record.id, run);
     this.persist(sessionId, record);
+    this.session(sessionId).set(record.id, run);
     this.active++;
-    run.done = (async () => {
+    run.done = Promise.resolve().then(async () => {
+      let status: RunTerminal["status"] = "failed";
       try {
-        record.status = "running";
+        if (record.status === "starting") record.status = "running";
         record.updatedAt = new Date().toISOString();
         this.persist(sessionId, record);
         update("starting");
@@ -210,27 +272,36 @@ export class RunService {
           prompt,
           this.config.timeoutMs ?? 600_000,
           controller.signal,
-          (progress) => update(progress.phase, progress.text),
+          ({ phase, text, raw }) => update(phase, text, raw),
           (control) => {
             run.control = control;
           },
           this.config.abortGraceMs ?? 30_000,
         );
-        record.status = controller.signal.aborted
+        status = controller.signal.aborted
           ? "stopped"
           : record.outcome.error
             ? "failed"
             : "completed";
-      } catch (cause) {
+      } catch {
         record.outcome = {
           kind: "uncertain",
-          error: { code: "internal_error", message: String(cause) },
+          error: { code: "internal_error", message: "Could not supervise the child run" },
         };
-        record.status = "failed";
       } finally {
         this.active--;
+        record.status = status;
         record.updatedAt = new Date().toISOString();
-        this.persist(sessionId, record);
+        try {
+          this.persist(sessionId, record);
+        } catch {
+          status = "failed";
+          record.status = status;
+          record.outcome = {
+            kind: "uncertain",
+            error: { code: "internal_error", message: "Could not persist the terminal record" },
+          };
+        }
         this.pi.events.emit("multiagent:v1:run:terminal", {
           version: 1,
           id: record.id,
@@ -238,39 +309,56 @@ export class RunService {
           transport: "pi-rpc",
           sequence: ++sequence,
           phase: "terminal",
-          status: record.status,
+          status,
           ...(record.outcome?.result !== undefined ? { result: record.outcome.result } : {}),
-          ...(record.outcome?.error ? { error: record.outcome.error } : {}),
+          ...(record.outcome?.error ? { error: structuredClone(record.outcome.error) } : {}),
           capabilities: { referenceEvents: [] },
-        });
+        } satisfies RunTerminal);
       }
-    })();
-    return { id: record.id, record: { ...record } };
+    });
+    return { id: record.id, record: snapshot(record) };
   }
   async settle(sessionId: string, id: string): Promise<ChildRecord> {
     const run = this.entry(sessionId, id);
     await run.done;
-    return { ...run.record };
+    return snapshot(run.record);
   }
-  async wait(sessionId: string, ids?: string[], timeoutMs = 30_000) {
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 3_600_000)
+  async wait(
+    sessionId: string,
+    ids?: string[],
+    timeoutMs: number | null = 30_000,
+    signal?: AbortSignal,
+  ) {
+    if (
+      timeoutMs !== null &&
+      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 3_600_000)
+    )
       throw new RunFailure("invalid_request", "Invalid wait timeout");
     const selected =
       ids?.map((id) => this.entry(sessionId, id)) ??
       this.listAgents(sessionId).map(({ id }) => this.entry(sessionId, id));
-    if (
-      selected.every(({ record }) => !["starting", "running", "stopping"].includes(record.status))
-    )
-      return { timedOut: false, records: selected.map(({ record }) => ({ ...record })) };
+    if (signal?.aborted) throw new RunFailure("invalid_state", "Result wait cancelled");
+    if (selected.every(({ record }) => !isActive(record)))
+      return { timedOut: false, records: selected.map(({ record }) => snapshot(record)) };
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = await Promise.race([
-      Promise.all(selected.map(({ done }) => done)).then(() => false),
-      new Promise<true>((resolve) => {
-        timer = setTimeout(() => resolve(true), timeoutMs);
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
-    return { timedOut, records: selected.map(({ record }) => ({ ...record })) };
+    let cancel: (() => void) | undefined;
+    const waitLimit = new Promise<true>((resolve, reject) => {
+      if (timeoutMs !== null) timer = setTimeout(() => resolve(true), timeoutMs);
+      if (signal) {
+        cancel = () => reject(new RunFailure("invalid_state", "Result wait cancelled"));
+        signal.addEventListener("abort", cancel, { once: true });
+      }
+    });
+    try {
+      const timedOut = await Promise.race([
+        Promise.all(selected.map(({ done }) => done)).then(() => false),
+        waitLimit,
+      ]);
+      return { timedOut, records: selected.map(({ record }) => snapshot(record)) };
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (cancel) signal?.removeEventListener("abort", cancel);
+    }
   }
   async steer(sessionId: string, id: string, message: string) {
     const run = this.entry(sessionId, id);
@@ -287,8 +375,8 @@ export class RunService {
     if (run.record.status === "starting" || run.record.status === "running") {
       run.record.status = "stopping";
       run.controller.abort();
-      return { accepted: true, record: { ...run.record } };
+      return { accepted: true, record: snapshot(run.record) };
     }
-    return { accepted: false, record: { ...run.record } };
+    return { accepted: false, record: snapshot(run.record) };
   }
 }

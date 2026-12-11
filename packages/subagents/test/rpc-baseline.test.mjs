@@ -99,15 +99,17 @@ async function runProbeInProject(fixture, signal) {
   }
 }
 
-test("installed extension exposes the foreground subagent but not the feasibility probe", () => {
+test("installed extension exposes the foreground subagent but not the feasibility probe", async () => {
   const tools = [];
+  const hooks = new Map();
   extension({
     registerTool(tool) {
       tools.push(tool.name);
     },
-    on() {},
-    events: { on() {} },
+    on: (name, handler) => hooks.set(name, handler),
+    events: { on() {}, emit() {} },
   });
+  await hooks.get("session_shutdown")();
   expect(tools).toStrictEqual([
     "subagent",
     "get_subagent_result",
