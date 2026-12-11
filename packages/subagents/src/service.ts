@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   type ChildControl,
@@ -12,7 +13,8 @@ export type ChildRecord = {
   id: string;
   profile: string;
   parentSessionId: string;
-  status: "starting" | "running" | "completed" | "failed" | "stopping" | "stopped";
+  status: "starting" | "running" | "completed" | "failed" | "stopping" | "stopped" | "interrupted";
+  locator: { cwd: string; cliPath?: string };
   createdAt: string;
   updatedAt: string;
   restoration: { eligible: false; reason: string };
@@ -23,6 +25,7 @@ export type Config = {
   childSlots?: number;
   timeoutMs?: number;
   abortGraceMs?: number;
+  directRecordTtlMs?: number;
 };
 export class RunFailure extends Error {
   constructor(
@@ -38,13 +41,79 @@ type Running = {
   control?: ChildControl;
   done: Promise<void>;
 };
+const RECORD_ENTRY = "pixt-subagents:child-record:v1";
+export const DEFAULT_DIRECT_RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+type SessionStore = {
+  getEntries(): Array<{ type?: string; customType?: string; data?: unknown }>;
+  appendCustomEntry(customType: string, data?: unknown): string;
+};
+const isChildRecord = (value: unknown): value is ChildRecord => {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Partial<ChildRecord>;
+  return (
+    typeof record.id === "string" &&
+    typeof record.profile === "string" &&
+    typeof record.parentSessionId === "string" &&
+    ["starting", "running", "completed", "failed", "stopping", "stopped", "interrupted"].includes(
+      record.status as string,
+    ) &&
+    !!record.locator &&
+    typeof record.locator.cwd === "string" &&
+    typeof record.createdAt === "string" &&
+    Number.isFinite(Date.parse(record.updatedAt ?? "")) &&
+    !!record.restoration &&
+    record.restoration.eligible === false &&
+    typeof record.restoration.reason === "string"
+  );
+};
 export class RunService {
   private runs = new Map<string, Map<string, Running>>();
+  private stores = new Map<string, SessionStore>();
+  private loaded = new Set<string>();
   private active = 0;
   constructor(
     private pi: ExtensionAPI,
     private config: Config,
   ) {}
+  attachSession(sessionId: string, store: SessionStore) {
+    if (!sessionId) return;
+    this.stores.set(sessionId, store);
+    if (this.loaded.has(sessionId)) return;
+    this.loaded.add(sessionId);
+    const latest = new Map<string, ChildRecord>();
+    const cutoff = Date.now() - (this.config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS);
+    for (const entry of store.getEntries()) {
+      if (entry.type !== "custom" || entry.customType !== RECORD_ENTRY) continue;
+      const record = entry.data;
+      if (!isChildRecord(record) || record.parentSessionId !== sessionId) continue;
+      latest.set(record.id, record);
+    }
+    for (const source of latest.values()) {
+      if (Date.parse(source.updatedAt) < cutoff) continue;
+      const record = { ...source };
+      if (["starting", "running", "stopping"].includes(record.status)) {
+        record.status = "interrupted";
+        record.outcome = {
+          kind: "uncertain",
+          error: {
+            code: "transport_lost",
+            message:
+              "Parent process restarted while the child was active; its outcome is uncertain",
+          },
+        };
+        record.updatedAt = new Date().toISOString();
+        store.appendCustomEntry(RECORD_ENTRY, record);
+      }
+      this.session(sessionId).set(record.id, {
+        record,
+        controller: new AbortController(),
+        done: Promise.resolve(),
+      });
+    }
+  }
+  private persist(sessionId: string, record: ChildRecord) {
+    this.stores.get(sessionId)?.appendCustomEntry(RECORD_ENTRY, { ...record });
+  }
   private session(id: string) {
     let runs = this.runs.get(id);
     if (!runs) {
@@ -53,15 +122,40 @@ export class RunService {
     }
     return runs;
   }
+  private isExpired(record: ChildRecord): boolean {
+    if (["starting", "running", "stopping"].includes(record.status)) return false;
+    const ttl = this.config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS;
+    return Date.parse(record.updatedAt) < Date.now() - ttl;
+  }
+  private purgeExpired(sessionId: string) {
+    const runs = this.session(sessionId);
+    for (const [id, run] of runs) {
+      if (this.isExpired(run.record)) runs.delete(id);
+    }
+  }
   private entry(sessionId: string, id: string): Running {
-    const run = this.session(sessionId).get(id);
-    if (!run) throw new RunFailure("unknown_run", "Unknown run in this parent session");
+    const runs = this.session(sessionId);
+    const run = runs.get(id);
+    if (!run || this.isExpired(run.record)) {
+      runs.delete(id);
+      throw new RunFailure("unknown_run", "Unknown run in this parent session");
+    }
     return run;
   }
   getRecord(sessionId: string, id: string): ChildRecord {
     return { ...this.entry(sessionId, id).record };
   }
+  resumeRefusal(sessionId: string, id: string): string {
+    const { record } = this.entry(sessionId, id);
+    if (!this.config.profiles[record.profile])
+      return `Profile '${record.profile}' is not configured`;
+    if (!existsSync(record.locator.cwd))
+      return `Original workspace is missing: ${record.locator.cwd}`;
+    if (!record.restoration.eligible) return record.restoration.reason;
+    return "Pi RPC session restoration is not supported";
+  }
   listAgents(sessionId: string): ChildRecord[] {
+    this.purgeExpired(sessionId);
     return [...this.session(sessionId).values()].reverse().map(({ record }) => ({ ...record }));
   }
   spawn(
@@ -82,6 +176,7 @@ export class RunService {
       profile: profileName,
       parentSessionId: sessionId,
       status: "starting",
+      locator: { cwd: profile.cwd, ...(profile.cliPath ? { cliPath: profile.cliPath } : {}) },
       createdAt: now,
       updatedAt: now,
       restoration: { eligible: false, reason: "Ephemeral RPC session cannot be restored" },
@@ -102,10 +197,13 @@ export class RunService {
     };
     const run: Running = { record, controller, done: Promise.resolve() };
     this.session(sessionId).set(record.id, run);
+    this.persist(sessionId, record);
     this.active++;
     run.done = (async () => {
       try {
         record.status = "running";
+        record.updatedAt = new Date().toISOString();
+        this.persist(sessionId, record);
         update("starting");
         record.outcome = await runChild(
           profile,
@@ -132,6 +230,7 @@ export class RunService {
       } finally {
         this.active--;
         record.updatedAt = new Date().toISOString();
+        this.persist(sessionId, record);
         this.pi.events.emit("multiagent:v1:run:terminal", {
           version: 1,
           id: record.id,
@@ -156,9 +255,9 @@ export class RunService {
   async wait(sessionId: string, ids?: string[], timeoutMs = 30_000) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 3_600_000)
       throw new RunFailure("invalid_request", "Invalid wait timeout");
-    const selected = ids?.map((id) => this.entry(sessionId, id)) ?? [
-      ...this.session(sessionId).values(),
-    ];
+    const selected =
+      ids?.map((id) => this.entry(sessionId, id)) ??
+      this.listAgents(sessionId).map(({ id }) => this.entry(sessionId, id));
     if (
       selected.every(({ record }) => !["starting", "running", "stopping"].includes(record.status))
     )
