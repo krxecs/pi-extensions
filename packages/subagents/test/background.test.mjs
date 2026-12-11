@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { expectPiDifferential } from "./differential.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 async function fixture(delayMs = 0) {
@@ -185,6 +186,10 @@ test("real Pi background child retains its outcome; wait timeout never cancels i
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
     expect(result.details.timedOut).toBe(false);
     expect(result.details.records[0].outcome.result).toBe("BACKGROUND_OK");
+    expectPiDifferential("success", h.events, {
+      status: result.details.records[0].status,
+      outcomeKind: result.details.records[0].outcome.kind,
+    });
     expect((await h.bus("getRecord", { id })).result.outcome.kind).toBe("observed");
     expect(h.events.filter((event) => event.name === "multiagent:v1:run:terminal")).toHaveLength(1);
     expect(
@@ -220,12 +225,17 @@ test("a separate Pi host process restores records and isolates a switched sessio
       started.sessionFile,
       started.id,
     );
+    expect(started.status).toBe("running");
     expect(restored.sessionId).toBe(started.sessionId);
     expect(restored.details.records[0].status).toBe("interrupted");
     expect(restored.details.records[0].outcome.kind).toBe("uncertain");
     expect(restored.resume.kind).toBe("refused");
     expect(restored.resume.reason).toMatch(/Ephemeral RPC session cannot be restored/);
-    expect(restored.referenceEvents).toEqual([]);
+    expectPiDifferential("restart", restored.referenceEvents, {
+      status: restored.details.records[0].status,
+      outcomeKind: restored.details.records[0].outcome.kind,
+      resumeKind: restored.resume.kind,
+    });
 
     const isolated = await runProcessHost(
       "isolate",
@@ -435,6 +445,14 @@ test("real Pi acknowledges a running steer without equating it with delivery", {
       }),
     ).toBe(true);
     expect(h.events.some((e) => e.value.phase === "steer_accepted")).toBe(true);
+    expectPiDifferential(
+      "steer",
+      h.events,
+      {
+        piAccepted: response.details.accepted,
+      },
+      "accepted",
+    );
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
     expect(result.details.timedOut).toBe(false);
     expect(h.events.filter((e) => e.name === "multiagent:v1:run:terminal")).toHaveLength(1);
@@ -464,6 +482,10 @@ test("real Pi abort after prompt acceptance leaves an uncertain stopped record",
     expect(result.details.timedOut).toBe(false);
     expect(result.details.records[0].status).toBe("stopped");
     expect(result.details.records[0].outcome.kind).toBe("uncertain");
+    expectPiDifferential("abort", h.events, {
+      status: result.details.records[0].status,
+      outcomeKind: result.details.records[0].outcome.kind,
+    });
   } finally {
     await f.close();
   }

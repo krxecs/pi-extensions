@@ -64,7 +64,7 @@ export const resultToolParams = Type.Union([
   object({
     agent_id: id,
     wait: Type.Optional(Type.Boolean()),
-    timeout: Type.Optional(Type.Number({ minimum: 0, maximum: 3600 })),
+    timeout: Type.Optional(Type.Number({ exclusiveMinimum: 0, maximum: 2_147_483_647 / 1000 })),
   }),
 ]);
 export const steerToolParams = Type.Union([

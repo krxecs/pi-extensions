@@ -6,6 +6,7 @@ const { SubagentEventsObserver } = await import(
   new URL("../observation/subagent-events-observer.ts", referenceEntry)
 );
 const { SteerTool } = await import(new URL("../tools/steer-tool.ts", referenceEntry));
+const { GetResultTool } = await import(new URL("../tools/get-result-tool.ts", referenceEntry));
 const { SessionLifecycleHandler } = await import(
   new URL("../handlers/lifecycle.ts", referenceEntry)
 );
@@ -65,7 +66,7 @@ function captureReferenceChildScenario(scenario) {
   return events;
 }
 
-async function captureReferenceScenario(scenario) {
+async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
   const events = [];
   const observer = observerFor(events);
   const record = makeRecord();
@@ -99,7 +100,10 @@ async function captureReferenceScenario(scenario) {
         { getRecord: () => record },
         { emit: (channel, data) => events.push({ channel, data }) },
       );
-      record.steer = async () => ({ kind: "delivered" });
+      record.steer = async () =>
+        steerOutcome === "rejected"
+          ? { kind: "rejected", status: "stopped" }
+          : { kind: "delivered" };
       record.getContextPercent = () => null;
       await steerTool.execute("fixture-call", { agent_id: record.id, message: "change course" });
       break;
@@ -156,6 +160,24 @@ test("pinned reference spawn tool schema matches the checked-in argument invento
   ).toEqual(fixture.toolArgumentGaps.referenceSpawnTypes);
 });
 
+test("pinned reference result timeout rejects zero and accepts the timer boundary", async () => {
+  const get = new GetResultTool({ getRecord: () => undefined }, {});
+  const max = 2_147_483_647 / 1000;
+  for (const [timeout, valid] of [
+    [0, false],
+    [-0.1, false],
+    [0.001, true],
+    [3600, true],
+    [max, true],
+    [max + 0.001, false],
+  ]) {
+    const call = get.execute("fixture", { agent_id: "missing", wait: true, timeout });
+    if (valid)
+      expect((await call).content[0].text, `timeout ${timeout}`).toMatch(/Agent not found/);
+    else await expect(call, `timeout ${timeout}`).rejects.toThrow(/Invalid timeout/);
+  }
+});
+
 test("pinned reference observer produces the checked-in differential traces", async () => {
   const scenarios = Object.keys(fixture.referenceTraces);
   expect(scenarios).toEqual(["success", "failure", "abort", "steer", "restart"]);
@@ -168,4 +190,10 @@ test("pinned reference observer produces the checked-in differential traces", as
       `${scenario} child lifecycle`,
     ).toEqual(fixture.referenceTraces[scenario].childEvents);
   }
+  expect(normalize(await captureReferenceScenario("steer", "rejected"))).toEqual(
+    fixture.referenceRejectedSteerEvents,
+  );
+  expect(fixture.referenceTraces.steer.events).toEqual([
+    { channel: "subagents:steered", data: { id: "fixture-1", message: "change course" } },
+  ]);
 });

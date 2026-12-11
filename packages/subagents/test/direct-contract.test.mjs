@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as pkg from "@pixt/subagents";
 import { Value } from "typebox/value";
 import { afterEach, expect, test } from "vitest";
+import { expectPiDifferential, differentialFixture as referenceFixture } from "./differential.mjs";
 
 const request = (requestId, method = "ping", params = {}) => ({
   version: 1,
@@ -12,18 +13,7 @@ const request = (requestId, method = "ping", params = {}) => ({
   params,
 });
 const slot = Symbol.for("@gotgenes/pi-subagents:service");
-const referenceFixture = JSON.parse(
-  await readFile(new URL("./fixtures/reference-25.0.5-events.json", import.meta.url), "utf8"),
-);
 const hosts = [];
-const referenceChannels = new Set(referenceFixture.notEmitted.map(({ channel }) => channel));
-function expectNoReferenceEvents(h, scenario, from = 0) {
-  const actual = h.emitted
-    .slice(from)
-    .filter(({ name }) => referenceChannels.has(name))
-    .map(({ name, value }) => ({ channel: name, data: value }));
-  expect(actual, scenario).toEqual(referenceFixture.referenceTraces[scenario].piReferenceEvents);
-}
 function host(config = {}, bus) {
   let sessionId = "parent-1";
   const ctx = { sessionManager: { getSessionId: () => sessionId } };
@@ -325,6 +315,28 @@ test("direct tools expose only supported argument names and reject reference opt
   ).toBe("invalid_request");
 });
 
+test("reference-shaped result timeout rejects zero and follows the pinned upper bound", async () => {
+  const h = host();
+  const get = h.tools.get("get_subagent_result");
+  const max = 2_147_483_647 / 1000;
+  for (const [timeout, valid] of [
+    [0, false],
+    [-0.1, false],
+    [0.001, true],
+    [3600, true],
+    [max, true],
+    [max + 0.001, false],
+  ]) {
+    const params = { agent_id: "missing", wait: true, timeout };
+    expect(Value.Check(get.parameters, params), `timeout ${timeout}`).toBe(valid);
+    if (!valid)
+      expect(
+        (await get.execute("call", params, undefined, undefined, h.ctx)).details.error.code,
+      ).toBe("invalid_request");
+  }
+  expect(Value.Check(get.parameters, { id: "missing", timeoutMs: 0 })).toBe(true);
+});
+
 test("reference-shaped tool arguments can start and retrieve a direct run", async () => {
   const { h, close } = await rpcFixture();
   try {
@@ -456,7 +468,10 @@ test("a successful run exposes exact public records and bounded ordered tagged u
         capabilities: { referenceEvents: [] },
       },
     });
-    expectNoReferenceEvents(h, "success");
+    expectPiDifferential("success", h.emitted, {
+      status: record.status,
+      outcomeKind: record.outcome.kind,
+    });
   } finally {
     await close();
   }
@@ -501,7 +516,11 @@ test("an abnormal child exit after settlement does not emit a successful termina
       error: { code: "transport_lost" },
     });
     expect(terminal[0].value).not.toHaveProperty("result");
-    expectNoReferenceEvents(h, "failure", scenarioStart);
+    expectPiDifferential("failure", h.emitted.slice(scenarioStart), {
+      status: terminal[0].value.status,
+      outcomeKind: h.replies().at(-1).result.records[0].outcome.kind,
+      errorCode: terminal[0].value.error.code,
+    });
   } finally {
     await close();
   }
@@ -520,7 +539,14 @@ test("steer and abort run paths emit no unverified reference channels", async ()
 
     const steerStart = h.emitted.length;
     expect(await service.steer(id, "change course")).toBe(false);
-    expectNoReferenceEvents(h, "steer", steerStart);
+    expectPiDifferential(
+      "steer",
+      h.emitted.slice(steerStart),
+      {
+        piAccepted: false,
+      },
+      "rejected",
+    );
 
     const abortStart = h.emitted.length;
     expect(service.abort(id)).toBe(true);
@@ -528,20 +554,13 @@ test("steer and abort run paths emit no unverified reference channels", async ()
     expect(
       h.emitted.filter(({ name }) => name === "multiagent:v1:run:terminal").at(-1).value.status,
     ).toBe("stopped");
-    expectNoReferenceEvents(h, "abort", abortStart);
+    expectPiDifferential("abort", h.emitted.slice(abortStart), {
+      status: service.getRecord(id).status,
+      outcomeKind: service.getRecord(id).outcome.kind,
+    });
   } finally {
     await close();
   }
-});
-
-test("a fresh host restart does not replay reference lifecycle channels", async () => {
-  const previous = host();
-  await previous.start();
-  await previous.shutdown();
-
-  const restarted = host();
-  await restarted.start();
-  expectNoReferenceEvents(restarted, "restart");
 });
 
 test("a consumer can time out before a reply, and unload settles live work without replay", async () => {

@@ -190,6 +190,27 @@
     }
   ],
   "requiredBeforeAnyFutureClaim": ["success", "failure", "abort", "steer", "restart"],
+  "piEvidence": {
+    "success": { "status": "completed", "outcomeKind": "observed" },
+    "failure": { "status": "failed", "outcomeKind": "uncertain", "errorCode": "transport_lost" },
+    "abort": { "status": "stopped", "outcomeKind": "uncertain" },
+    "steer": {
+      "accepted": {
+        "referenceAccepted": true,
+        "piAccepted": true,
+        "piAcceptanceEvent": true,
+        "piDeliveryObserved": false
+      },
+      "rejected": {
+        "referenceAccepted": false,
+        "piAccepted": false,
+        "piAcceptanceEvent": false,
+        "piDeliveryObserved": false
+      }
+    },
+    "restart": { "status": "interrupted", "outcomeKind": "uncertain", "resumeKind": "refused" }
+  },
+  "referenceRejectedSteerEvents": [],
   "referenceTraces": {
     "success": {
       "meaning": "background agent created, initially started, then completed successfully",
