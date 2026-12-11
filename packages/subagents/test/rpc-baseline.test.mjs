@@ -106,8 +106,10 @@ test("installed extension exposes the foreground subagent but not the feasibilit
     registerTool(tool) {
       tools.push(tool.name);
     },
+    on() {},
+    events: { on() {} },
   });
-  assert.deepEqual(tools, ["subagent"]);
+  assert.deepEqual(tools, ["subagent", "get_subagent_result", "steer_subagent", "abort_subagent"]);
 });
 
 test("pinned Pi 1.7.0 RPC child settles after a correlated prompt in a temporary project", {
