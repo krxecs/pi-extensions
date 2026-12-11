@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { RpcClient } from "@earendil-works/pi-coding-agent";
 import { runProbe } from "./rpc-probe.mjs";
+import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 const packageDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const { default: extension } = await import(path.join(packageDir, "dist/index.mjs"));
@@ -58,19 +59,7 @@ async function fixture(responseStatus = 200) {
   const agentDir = path.join(directory, "agent");
   await (await import("node:fs/promises")).mkdir(agentDir);
   await writeFile(path.join(directory, "README.md"), "Temporary RPC project\n");
-  await writeFile(
-    path.join(agentDir, "models.json"),
-    JSON.stringify({
-      providers: {
-        smoke: {
-          baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
-          api: "openai-completions",
-          apiKey: "test-only",
-          models: [{ id: "smoke-model", contextWindow: 8192, maxTokens: 128 }],
-        },
-      },
-    }),
-  );
+  await writeSmokeProvider(agentDir, server.address().port);
   return {
     directory,
     agentDir,
