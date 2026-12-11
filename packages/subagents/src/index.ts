@@ -1,51 +1,75 @@
-import { randomUUID } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-  type Outcome,
-  type Profile,
-  type RunError,
-  type RunErrorCode,
-  runChild,
-} from "./transport.js";
+import { type ChildRecord, type Config, RunFailure, RunService } from "./service.js";
 
-export type ChildRecord = {
-  id: string;
-  profile: string;
-  parentSessionId: string;
-  status: "starting" | "running" | "completed" | "failed";
-  createdAt: string;
-  updatedAt: string;
-  restoration: { eligible: false; reason: string };
-  outcome?: Outcome;
-};
-export type ForegroundConfig = {
-  profiles: Record<string, Profile>;
-  childSlots?: number;
-  timeoutMs?: number;
-};
-const error = (code: RunErrorCode, message: string): RunError => ({ code, message });
-const defaultConfig = (): ForegroundConfig => ({
+export type { ChildRecord } from "./service.js";
+export type ForegroundConfig = Config;
+const defaultConfig = (): Config => ({
   profiles: { coding: { cwd: process.cwd() } },
   childSlots: 4,
   timeoutMs: 600_000,
 });
+const idParams = Type.Object(
+  { id: Type.String({ minLength: 1 }) },
+  { additionalProperties: false },
+);
+const fields = (value: Record<string, unknown>, allowed: string[]) => {
+  if (Object.keys(value).some((key) => !allowed.includes(key)))
+    throw new RunFailure("invalid_request", "Unexpected request field");
+};
+const identifier = (value: unknown) => {
+  if (typeof value !== "string" || !value || value.length > 256)
+    throw new RunFailure("invalid_request", "Invalid run ID");
+  return value;
+};
+const reply = (value: unknown, failure = false) => ({
+  content: [{ type: "text" as const, text: JSON.stringify(value) }],
+  details: value,
+  ...(failure ? { isError: true } : {}),
+});
+const toolResult = (operation: () => Promise<unknown> | unknown) =>
+  Promise.resolve()
+    .then(operation)
+    .then(
+      (value) => reply(value),
+      (cause) =>
+        reply(
+          {
+            error:
+              cause instanceof RunFailure
+                ? { code: cause.code, message: cause.message }
+                : { code: "internal_error", message: String(cause) },
+          },
+          true,
+        ),
+    );
 
 /** Profiles are trusted host configuration, never supplied by the model. */
-export function createSubagentsExtension(config: ForegroundConfig) {
+export function createSubagentsExtension(config: Config) {
   const childSlots = config.childSlots ?? 4;
   const timeoutMs = config.timeoutMs ?? 600_000;
+  const abortGraceMs = config.abortGraceMs ?? 30_000;
   if (!Number.isSafeInteger(childSlots) || childSlots < 1 || childSlots > 64)
     throw new Error("Invalid child slot limit");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000)
     throw new Error("Invalid child deadline");
+  if (!Number.isSafeInteger(abortGraceMs) || abortGraceMs < 1 || abortGraceMs > 60_000)
+    throw new Error("Invalid abort grace");
   return (pi: ExtensionAPI): void => {
-    let active = 0;
+    const service = new RunService(pi, config);
+    let activeSessionId = "";
+    pi.on("session_start", (_event, ctx) => {
+      activeSessionId = ctx.sessionManager.getSessionId();
+    });
+    const session = (ctx: { sessionManager: { getSessionId(): string } }) => {
+      activeSessionId = ctx.sessionManager.getSessionId();
+      return activeSessionId;
+    };
     pi.registerTool({
       name: "subagent",
       label: "Subagent",
       description:
-        "Run one foreground coding task using a trusted named profile. No directory, executable, tool or per-call model/turn overrides.",
+        "Run a coding task using a trusted named profile. Set foreground:false to retrieve it later by ID.",
       parameters: Type.Object(
         {
           profile: Type.String({ minLength: 1 }),
@@ -60,91 +84,216 @@ export function createSubagentsExtension(config: ForegroundConfig) {
         { additionalProperties: false },
       ),
       async execute(_callId, params, signal, onUpdate, ctx) {
-        const reply = (record?: ChildRecord, failure?: RunError) => ({
-          content: [{ type: "text" as const, text: JSON.stringify(record ?? { error: failure }) }],
-          details: record ?? { error: failure },
-          ...(failure || record?.status === "failed" ? { isError: true } : {}),
-        });
-        if (params.foreground === false)
-          return reply(
-            undefined,
-            error("unsupported_capability", "Background spawn is not supported"),
-          );
-        if (
-          params.model !== undefined ||
-          params.thinking !== undefined ||
-          params.maxTurns !== undefined ||
-          params.timeoutMs !== undefined
-        )
-          return reply(
-            undefined,
-            error("unsupported_capability", "Per-spawn overrides are not supported"),
-          );
-        const profile = config.profiles[params.profile];
-        if (!profile) return reply(undefined, error("invalid_request", "Unknown profile"));
-        if (active >= childSlots)
-          return reply(undefined, error("capacity_exceeded", "All child slots are occupied"));
-        active++;
-        const now = new Date().toISOString();
-        const record: ChildRecord = {
-          id: randomUUID(),
-          profile: params.profile,
-          parentSessionId: ctx.sessionManager.getSessionId(),
-          status: "starting",
-          createdAt: now,
-          updatedAt: now,
-          restoration: { eligible: false, reason: "Ephemeral RPC session cannot be restored" },
-        };
-        let sequence = 0;
-        const update = (phase: string, text?: string) => {
-          sequence++;
-          pi.events.emit("multiagent:v1:run:update", {
-            version: 1,
-            id: record.id,
-            parentSessionId: record.parentSessionId,
-            transport: "pi-rpc",
-            sequence,
-            phase,
-            ...(text ? { progress: text } : {}),
-          });
-          onUpdate?.({ content: [{ type: "text", text: text ?? phase }], details: record });
-        };
-        try {
-          record.status = "running";
-          update("starting");
-          record.outcome = await runChild(
-            profile,
+        return toolResult(async () => {
+          if (
+            params.model !== undefined ||
+            params.thinking !== undefined ||
+            params.maxTurns !== undefined ||
+            params.timeoutMs !== undefined
+          )
+            throw new RunFailure("unsupported_capability", "Per-spawn overrides are not supported");
+          const { id, record } = service.spawn(
+            session(ctx),
+            params.profile,
             params.prompt,
-            timeoutMs,
-            signal ?? new AbortController().signal,
-            (progress) => update(progress.phase, progress.text),
+            (phase, text, current) =>
+              onUpdate?.({
+                content: [{ type: "text", text: text ?? phase }],
+                details: current,
+              }),
           );
-          record.status = record.outcome.error ? "failed" : "completed";
-        } catch (cause) {
-          record.outcome = { kind: "uncertain", error: error("internal_error", String(cause)) };
-          record.status = "failed";
-        } finally {
-          active--;
-          record.updatedAt = new Date().toISOString();
-          pi.events.emit("multiagent:v1:run:terminal", {
-            version: 1,
-            id: record.id,
-            parentSessionId: record.parentSessionId,
-            transport: "pi-rpc",
-            sequence: ++sequence,
-            phase: "terminal",
-            status: record.status,
-            ...(record.outcome?.result !== undefined ? { result: record.outcome.result } : {}),
-            ...(record.outcome?.error ? { error: record.outcome.error } : {}),
-            capabilities: { referenceEvents: [] },
-          });
-        }
-        return reply(record);
+          if (params.foreground === false) return { id, record };
+          const abort = () => service.abort(session(ctx), id);
+          signal?.addEventListener("abort", abort, { once: true });
+          if (signal?.aborted) abort();
+          try {
+            await service.wait(session(ctx), [id], timeoutMs + abortGraceMs + 2000);
+            return service.getRecord(session(ctx), id);
+          } finally {
+            signal?.removeEventListener("abort", abort);
+          }
+        }).then((result) => {
+          if ((result.details as ChildRecord)?.status === "failed")
+            return reply(result.details, true);
+          return result;
+        });
       },
+    });
+    pi.registerTool({
+      name: "get_subagent_result",
+      label: "Get subagent result",
+      description:
+        "Retrieve a parent-session child record, optionally waiting without cancelling it.",
+      parameters: Type.Object(
+        {
+          id: Type.String({ minLength: 1 }),
+          timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 3_600_000 })),
+        },
+        { additionalProperties: false },
+      ),
+      execute(_id, params, _signal, _onUpdate, ctx) {
+        return toolResult(() => service.wait(session(ctx), [params.id], params.timeoutMs ?? 0));
+      },
+    });
+    pi.registerTool({
+      name: "steer_subagent",
+      label: "Steer subagent",
+      description: "Steer a running child; acceptance does not prove delivery.",
+      parameters: Type.Object(
+        {
+          id: Type.String({ minLength: 1 }),
+          message: Type.String({ minLength: 1, maxLength: 65536 }),
+        },
+        { additionalProperties: false },
+      ),
+      execute(_id, params, _signal, _onUpdate, ctx) {
+        return toolResult(() => service.steer(session(ctx), params.id, params.message));
+      },
+    });
+    pi.registerTool({
+      name: "abort_subagent",
+      label: "Abort subagent",
+      description: "Request cancellation of a child.",
+      parameters: idParams,
+      execute(_id, params, _signal, _onUpdate, ctx) {
+        return toolResult(() => service.abort(session(ctx), params.id));
+      },
+    });
+    const seenRequests = new Set<string>();
+    pi.events.on("multiagent:v1:request", async (input: unknown) => {
+      if (!input || typeof input !== "object") return;
+      const request = input as Record<string, unknown>;
+      const requestId = request.requestId;
+      if (typeof requestId !== "string" || !requestId || requestId.length > 256) return;
+      const method = typeof request.method === "string" ? request.method : "";
+      if (seenRequests.has(requestId)) return;
+      seenRequests.add(requestId);
+      if (seenRequests.size > 4096) {
+        const oldest = seenRequests.values().next().value;
+        if (oldest) seenRequests.delete(oldest);
+      }
+      const base = { version: 1, requestId, method };
+      const emit = (value: Record<string, unknown>) =>
+        pi.events.emit("multiagent:v1:reply", { ...base, ...value });
+      try {
+        fields(request, ["version", "requestId", "method", "params"]);
+        if (request.version !== 1)
+          throw new RunFailure("unsupported_version", "Unsupported contract version");
+        const params = request.params;
+        if (!params || typeof params !== "object" || Array.isArray(params))
+          throw new RunFailure("invalid_request", "Parameters must be an object");
+        const p = params as Record<string, unknown>;
+        const allowed: Record<string, string[]> = {
+          ping: [],
+          capabilities: [],
+          spawn: [
+            "profile",
+            "prompt",
+            "description",
+            "foreground",
+            "model",
+            "thinking",
+            "maxTurns",
+            "timeoutMs",
+          ],
+          getRecord: ["id"],
+          listAgents: [],
+          wait: ["ids", "timeoutMs"],
+          steer: ["id", "message"],
+          abort: ["id"],
+          resume: ["id", "prompt"],
+        };
+        if (allowed[method]) fields(p, allowed[method]);
+        if (!activeSessionId)
+          throw new RunFailure("invalid_state", "No active parent session context on event bus");
+        const sessionId = activeSessionId;
+        let result: object;
+        switch (method) {
+          case "ping":
+            result = { contractVersion: 1, implementation: "@pixt/subagents" };
+            break;
+          case "capabilities":
+            result = {
+              profiles: Object.fromEntries(
+                Object.keys(config.profiles).map((name) => [
+                  name,
+                  {
+                    operations: ["spawn", "getRecord", "listAgents", "abort", "steer", "wait"],
+                    unsupported: ["resume", "model", "thinking", "maxTurns", "timeoutMs"],
+                    referenceEvents: [],
+                  },
+                ]),
+              ),
+            };
+            break;
+          case "spawn": {
+            if (
+              typeof p.profile !== "string" ||
+              typeof p.prompt !== "string" ||
+              (p.foreground !== undefined && typeof p.foreground !== "boolean")
+            )
+              throw new RunFailure("invalid_request", "Invalid spawn parameters");
+            if (["model", "thinking", "maxTurns", "timeoutMs"].some((key) => key in p))
+              throw new RunFailure(
+                "unsupported_capability",
+                "Per-spawn overrides are not supported",
+              );
+            result = service.spawn(sessionId, p.profile, p.prompt);
+            break;
+          }
+          case "getRecord":
+            result = service.getRecord(sessionId, identifier(p.id));
+            break;
+          case "listAgents":
+            result = { records: service.listAgents(sessionId) };
+            break;
+          case "wait": {
+            if (
+              p.ids !== undefined &&
+              (!Array.isArray(p.ids) ||
+                p.ids.length > 64 ||
+                p.ids.some((id) => typeof id !== "string" || !id || id.length > 256))
+            )
+              throw new RunFailure("invalid_request", "Invalid wait IDs");
+            result = await service.wait(
+              sessionId,
+              p.ids as string[] | undefined,
+              p.timeoutMs as number | undefined,
+            );
+            break;
+          }
+          case "steer": {
+            if (typeof p.message !== "string")
+              throw new RunFailure("invalid_request", "Invalid steer message");
+            result = await service.steer(sessionId, identifier(p.id), p.message);
+            break;
+          }
+          case "abort":
+            result = service.abort(sessionId, identifier(p.id));
+            break;
+          case "resume": {
+            service.getRecord(sessionId, identifier(p.id));
+            if (typeof p.prompt !== "string" || !p.prompt)
+              throw new RunFailure("invalid_request", "Invalid resume prompt");
+            result = { kind: "refused", reason: "Ephemeral RPC sessions cannot be restored" };
+            break;
+          }
+          default:
+            throw new RunFailure("unsupported_method", "Unknown method");
+        }
+        emit({ ok: true, result });
+      } catch (cause) {
+        emit({
+          ok: false,
+          error:
+            cause instanceof RunFailure
+              ? { code: cause.code, message: cause.message }
+              : { code: "internal_error", message: String(cause) },
+        });
+      }
     });
   };
 }
-
 export default function subagents(pi: ExtensionAPI): void {
   createSubagentsExtension(defaultConfig())(pi);
 }

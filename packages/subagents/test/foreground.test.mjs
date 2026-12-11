@@ -79,9 +79,11 @@ function harness(profile, config = {}) {
   let tool;
   createSubagentsExtension({ profiles: { coding: profile }, ...config })({
     registerTool(value) {
-      tool = value;
+      if (value.name === "subagent") tool = value;
     },
+    on() {},
     events: {
+      on() {},
       emit(channel, value) {
         events.push({ channel, value });
       },
