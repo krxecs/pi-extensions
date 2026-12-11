@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
@@ -33,7 +34,16 @@ async function fixture(delayMs = 0) {
     },
   };
 }
-function host(profile, config = {}) {
+function host(profile, config = {}, persistedEntries = []) {
+  const entries = () =>
+    Array.isArray(persistedEntries) ? persistedEntries : persistedEntries.getEntries();
+  const append = (customType, data) => {
+    if (Array.isArray(persistedEntries)) {
+      persistedEntries.push({ type: "custom", customType, data });
+      return String(persistedEntries.length);
+    }
+    return persistedEntries.appendCustomEntry(customType, data);
+  };
   const tools = new Map();
   const events = [];
   const handlers = new Map();
@@ -56,13 +66,23 @@ function host(profile, config = {}) {
   const ctx = { sessionManager: { getSessionId: () => "parent-1" } };
   return {
     events,
+    persistedEntries,
     async call(name, params, sessionId = "parent-1") {
       return tools.get(name).execute("call", params, new AbortController().signal, undefined, {
-        sessionManager: { getSessionId: () => sessionId },
+        sessionManager: {
+          getSessionId: () => sessionId,
+          getEntries: entries,
+          appendCustomEntry: append,
+        },
       });
     },
-    async bus(method, params = {}) {
-      await handlers.get("session_start")({}, ctx);
+    async bus(method, params = {}, parent = ctx.sessionManager.getSessionId()) {
+      const manager = {
+        getSessionId: () => parent,
+        getEntries: entries,
+        appendCustomEntry: append,
+      };
+      await handlers.get("session_start")({}, { sessionManager: manager });
       const requestId = crypto.randomUUID();
       await handlers.get("multiagent:v1:request")({ version: 1, requestId, method, params });
       return events.findLast(
@@ -70,7 +90,16 @@ function host(profile, config = {}) {
       ).value;
     },
     async request(input, parent = "parent-1") {
-      await handlers.get("session_start")({}, { sessionManager: { getSessionId: () => parent } });
+      await handlers.get("session_start")(
+        {},
+        {
+          sessionManager: {
+            getSessionId: () => parent,
+            getEntries: entries,
+            appendCustomEntry: append,
+          },
+        },
+      );
       await handlers.get("multiagent:v1:request")(input);
       return events.filter(
         (e) => e.name === "multiagent:v1:reply" && e.value.requestId === input.requestId,
@@ -129,6 +158,129 @@ test("real Pi background child retains its outcome; wait timeout never cancels i
     assert.equal(
       (await h.call("get_subagent_result", { id }, "other-parent")).details.error.code,
       "unknown_run",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("restart restores an active real child as interrupted and refuses unsafe resume", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture(5000);
+  try {
+    const workspace = path.join(f.directory, "workspace");
+    await mkdir(workspace);
+    const sessionDir = path.join(f.directory, "sessions");
+    const parent = SessionManager.create(workspace, sessionDir);
+    parent.appendMessage({ role: "user", content: "parent fixture", timestamp: Date.now() });
+    const sessionFile = parent.getSessionFile();
+    assert.ok(sessionFile);
+    const profile = {
+      cwd: workspace,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args,
+    };
+    const parentSessionId = parent.getSessionId();
+    const beforeRestart = host(profile, {}, parent);
+    const spawned = await beforeRestart.call(
+      "subagent",
+      { profile: "coding", prompt: "Reply BACKGROUND_OK", foreground: false },
+      parentSessionId,
+    );
+    const { id } = spawned.details;
+    for (
+      let i = 0;
+      i < 200 &&
+      !parent
+        .getEntries()
+        .some(
+          (entry) =>
+            entry.type === "custom" &&
+            entry.customType === "pixt-subagents:child-record:v1" &&
+            entry.data?.status === "running",
+        );
+      i++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+      parent
+        .getEntries()
+        .some(
+          (entry) =>
+            entry.type === "custom" &&
+            entry.customType === "pixt-subagents:child-record:v1" &&
+            entry.data?.status === "running",
+        ),
+      true,
+    );
+
+    const reopened = SessionManager.open(sessionFile);
+    const afterRestart = host(profile, {}, reopened);
+    const restored = await afterRestart.bus("getRecord", { id }, parentSessionId);
+    assert.equal(reopened.getSessionId(), parentSessionId);
+    assert.equal(restored.result?.status, "interrupted", JSON.stringify(restored));
+    assert.equal(restored.result.outcome.kind, "uncertain");
+    assert.match(restored.result.outcome.error.message, /outcome is uncertain/);
+    const refused = await afterRestart.bus(
+      "resume",
+      { id, prompt: "do not replay" },
+      parentSessionId,
+    );
+    assert.equal(refused.result.kind, "refused");
+    assert.match(refused.result.reason, /Ephemeral RPC session cannot be restored/);
+    const missingProfile = host(profile, { profiles: {} }, reopened);
+    const profileRefusal = await missingProfile.bus(
+      "resume",
+      { id, prompt: "resume" },
+      parentSessionId,
+    );
+    assert.match(profileRefusal.result.reason, /Profile 'coding' is not configured/);
+    assert.equal(
+      (await afterRestart.bus("getRecord", { id }, "other-parent")).error.code,
+      "unknown_run",
+    );
+    assert.equal(
+      reopened
+        .getEntries()
+        .filter(
+          (entry) =>
+            entry.type === "custom" &&
+            entry.customType === "pixt-subagents:child-record:v1" &&
+            entry.data?.id === id,
+        ).length >= 3,
+      true,
+    );
+    await beforeRestart.call("abort_subagent", { id }, parentSessionId);
+    await beforeRestart.call("get_subagent_result", { id, timeoutMs: 7000 }, parentSessionId);
+    await rm(workspace, { recursive: true, force: true });
+    const missingWorkspace = host(profile, {}, SessionManager.open(sessionFile));
+    const workspaceRefusal = await missingWorkspace.bus(
+      "resume",
+      { id, prompt: "resume" },
+      parentSessionId,
+    );
+    assert.match(workspaceRefusal.result.reason, /Original workspace is missing/);
+
+    const latestRecord = parent
+      .getEntries()
+      .filter(
+        (entry) => entry.type === "custom" && entry.customType === "pixt-subagents:child-record:v1",
+      )
+      .findLast((entry) => entry.data?.id === id).data;
+    parent.appendCustomEntry("pixt-subagents:child-record:v1", {
+      ...latestRecord,
+      updatedAt: "2000-01-01T00:00:00.000Z",
+    });
+    parent.appendCustomEntry("pixt-subagents:child-record:v1", {
+      ...latestRecord,
+      id: "invalid-timestamp",
+      updatedAt: "not a date",
+    });
+    const expiredHost = host(profile, {}, SessionManager.open(sessionFile));
+    assert.equal(
+      (await expiredHost.bus("listAgents", {}, parentSessionId)).result.records.length,
+      0,
     );
   } finally {
     await f.close();

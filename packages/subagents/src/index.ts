@@ -1,6 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { type ChildRecord, type Config, RunFailure, RunService } from "./service.js";
+import {
+  type ChildRecord,
+  type Config,
+  DEFAULT_DIRECT_RECORD_TTL_MS,
+  RunFailure,
+  RunService,
+} from "./service.js";
 
 export type { ChildRecord } from "./service.js";
 export type ForegroundConfig = Config;
@@ -51,22 +57,38 @@ export function createSubagentsExtension(config: Config) {
   const childSlots = config.childSlots ?? 4;
   const timeoutMs = config.timeoutMs ?? 600_000;
   const abortGraceMs = config.abortGraceMs ?? 30_000;
+  const directRecordTtlMs = config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS;
   if (!Number.isSafeInteger(childSlots) || childSlots < 1 || childSlots > 64)
     throw new Error("Invalid child slot limit");
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000)
     throw new Error("Invalid child deadline");
   if (!Number.isSafeInteger(abortGraceMs) || abortGraceMs < 1 || abortGraceMs > 60_000)
     throw new Error("Invalid abort grace");
+  if (!Number.isSafeInteger(directRecordTtlMs) || directRecordTtlMs < 1)
+    throw new Error("Invalid direct record retention TTL");
   return (pi: ExtensionAPI): void => {
     const service = new RunService(pi, config);
     let activeSessionId = "";
-    pi.on("session_start", (_event, ctx) => {
+    const attach = (ctx: {
+      sessionManager: {
+        getSessionId(): string;
+        getEntries?: () => Array<{ type?: string; customType?: string; data?: unknown }>;
+        appendCustomEntry?: (customType: string, data?: unknown) => string;
+      };
+    }) => {
       activeSessionId = ctx.sessionManager.getSessionId();
-    });
-    const session = (ctx: { sessionManager: { getSessionId(): string } }) => {
-      activeSessionId = ctx.sessionManager.getSessionId();
+      if (ctx.sessionManager.getEntries && ctx.sessionManager.appendCustomEntry)
+        service.attachSession(
+          activeSessionId,
+          ctx.sessionManager as Parameters<typeof service.attachSession>[1],
+        );
       return activeSessionId;
     };
+    pi.on("session_start", (_event, ctx) => {
+      attach(ctx);
+    });
+    const session = (ctx: { sessionManager: Parameters<typeof attach>[0]["sessionManager"] }) =>
+      attach(ctx);
     pi.registerTool({
       name: "subagent",
       label: "Subagent",
@@ -281,7 +303,10 @@ export function createSubagentsExtension(config: Config) {
             service.getRecord(sessionId, identifier(p.id));
             if (typeof p.prompt !== "string" || !p.prompt)
               throw new RunFailure("invalid_request", "Invalid resume prompt");
-            result = { kind: "refused", reason: "Ephemeral RPC sessions cannot be restored" };
+            result = {
+              kind: "refused",
+              reason: service.resumeRefusal(sessionId, identifier(p.id)),
+            };
             break;
           }
           default:
