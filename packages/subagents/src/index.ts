@@ -13,10 +13,12 @@ const idParams = Type.Object(
   { id: Type.String({ minLength: 1 }) },
   { additionalProperties: false },
 );
-const fields = (value: Record<string, unknown>, allowed: string[]) => {
+const rejectUnknownFields = (value: Record<string, unknown>, allowed: string[]) => {
   if (Object.keys(value).some((key) => !allowed.includes(key)))
     throw new RunFailure("invalid_request", "Unexpected request field");
 };
+const unsupportedOverrides = (value: Record<string, unknown>) =>
+  ["model", "thinking", "maxTurns", "timeoutMs"].some((key) => key in value);
 const identifier = (value: unknown) => {
   if (typeof value !== "string" || !value || value.length > 256)
     throw new RunFailure("invalid_request", "Invalid run ID");
@@ -85,12 +87,7 @@ export function createSubagentsExtension(config: Config) {
       ),
       async execute(_callId, params, signal, onUpdate, ctx) {
         return toolResult(async () => {
-          if (
-            params.model !== undefined ||
-            params.thinking !== undefined ||
-            params.maxTurns !== undefined ||
-            params.timeoutMs !== undefined
-          )
+          if (unsupportedOverrides(params))
             throw new RunFailure("unsupported_capability", "Per-spawn overrides are not supported");
           const { id, record } = service.spawn(
             session(ctx),
@@ -107,8 +104,7 @@ export function createSubagentsExtension(config: Config) {
           signal?.addEventListener("abort", abort, { once: true });
           if (signal?.aborted) abort();
           try {
-            await service.wait(session(ctx), [id], timeoutMs + abortGraceMs + 2000);
-            return service.getRecord(session(ctx), id);
+            return await service.settle(session(ctx), id);
           } finally {
             signal?.removeEventListener("abort", abort);
           }
@@ -159,24 +155,26 @@ export function createSubagentsExtension(config: Config) {
         return toolResult(() => service.abort(session(ctx), params.id));
       },
     });
-    const seenRequests = new Set<string>();
+    const seenRequests = new Map<string, Set<string>>();
     pi.events.on("multiagent:v1:request", async (input: unknown) => {
       if (!input || typeof input !== "object") return;
       const request = input as Record<string, unknown>;
       const requestId = request.requestId;
       if (typeof requestId !== "string" || !requestId || requestId.length > 256) return;
       const method = typeof request.method === "string" ? request.method : "";
-      if (seenRequests.has(requestId)) return;
-      seenRequests.add(requestId);
-      if (seenRequests.size > 4096) {
-        const oldest = seenRequests.values().next().value;
-        if (oldest) seenRequests.delete(oldest);
+      const sessionRequests = seenRequests.get(activeSessionId) ?? new Set<string>();
+      seenRequests.set(activeSessionId, sessionRequests);
+      if (sessionRequests.has(requestId)) return;
+      sessionRequests.add(requestId);
+      if (sessionRequests.size > 4096) {
+        const oldest = sessionRequests.values().next().value;
+        if (oldest) sessionRequests.delete(oldest);
       }
       const base = { version: 1, requestId, method };
       const emit = (value: Record<string, unknown>) =>
         pi.events.emit("multiagent:v1:reply", { ...base, ...value });
       try {
-        fields(request, ["version", "requestId", "method", "params"]);
+        rejectUnknownFields(request, ["version", "requestId", "method", "params"]);
         if (request.version !== 1)
           throw new RunFailure("unsupported_version", "Unsupported contract version");
         const params = request.params;
@@ -203,7 +201,7 @@ export function createSubagentsExtension(config: Config) {
           abort: ["id"],
           resume: ["id", "prompt"],
         };
-        if (allowed[method]) fields(p, allowed[method]);
+        if (allowed[method]) rejectUnknownFields(p, allowed[method]);
         if (!activeSessionId)
           throw new RunFailure("invalid_state", "No active parent session context on event bus");
         const sessionId = activeSessionId;
@@ -219,7 +217,13 @@ export function createSubagentsExtension(config: Config) {
                   name,
                   {
                     operations: ["spawn", "getRecord", "listAgents", "abort", "steer", "wait"],
-                    unsupported: ["resume", "model", "thinking", "maxTurns", "timeoutMs"],
+                    unsupported: {
+                      resume: "Ephemeral Pi RPC child session cannot be restored",
+                      model: "Per-spawn model selection is not verified on Pi 1.7.0",
+                      thinking: "Per-spawn thinking selection is not verified on Pi 1.7.0",
+                      maxTurns: "Transport cannot enforce a turn count",
+                      timeoutMs: "Per-spawn deadline override is not supported",
+                    },
                     referenceEvents: [],
                   },
                 ]),
@@ -230,10 +234,12 @@ export function createSubagentsExtension(config: Config) {
             if (
               typeof p.profile !== "string" ||
               typeof p.prompt !== "string" ||
-              (p.foreground !== undefined && typeof p.foreground !== "boolean")
+              (p.foreground !== undefined && typeof p.foreground !== "boolean") ||
+              (p.description !== undefined &&
+                (typeof p.description !== "string" || p.description.length > 1024))
             )
               throw new RunFailure("invalid_request", "Invalid spawn parameters");
-            if (["model", "thinking", "maxTurns", "timeoutMs"].some((key) => key in p))
+            if (unsupportedOverrides(p))
               throw new RunFailure(
                 "unsupported_capability",
                 "Per-spawn overrides are not supported",

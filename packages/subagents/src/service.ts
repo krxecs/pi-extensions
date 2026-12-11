@@ -148,6 +148,11 @@ export class RunService {
     })();
     return { id: record.id, record: { ...record } };
   }
+  async settle(sessionId: string, id: string): Promise<ChildRecord> {
+    const run = this.entry(sessionId, id);
+    await run.done;
+    return { ...run.record };
+  }
   async wait(sessionId: string, ids?: string[], timeoutMs = 30_000) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 3_600_000)
       throw new RunFailure("invalid_request", "Invalid wait timeout");

@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
@@ -68,9 +69,32 @@ function host(profile, config = {}) {
         (event) => event.name === "multiagent:v1:reply" && event.value.requestId === requestId,
       ).value;
     },
+    async request(input, parent = "parent-1") {
+      await handlers.get("session_start")({}, { sessionManager: { getSessionId: () => parent } });
+      await handlers.get("multiagent:v1:request")(input);
+      return events.filter(
+        (e) => e.name === "multiagent:v1:reply" && e.value.requestId === input.requestId,
+      );
+    },
   };
 }
 const args = ["--provider", "smoke", "--model", "smoke-model"];
+
+test("foreground waits for settlement at the maximum configured deadline", {
+  timeout: 8000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const h = host(
+      { cwd: f.directory, env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir }, args },
+      { timeoutMs: 3_600_000, abortGraceMs: 60_000 },
+    );
+    const result = await h.call("subagent", { profile: "coding", prompt: "Reply BACKGROUND_OK" });
+    assert.equal(result.details.status, "completed");
+  } finally {
+    await f.close();
+  }
+});
 
 test("real Pi background child retains its outcome; wait timeout never cancels it", {
   timeout: 15000,
@@ -109,6 +133,27 @@ test("real Pi background child retains its outcome; wait timeout never cancels i
   } finally {
     await f.close();
   }
+});
+
+test("invalid bus input cannot dispatch, and request IDs are scoped to parent session", async () => {
+  const h = host({ cwd: process.cwd() });
+  const input = {
+    version: 1,
+    requestId: "same-id",
+    method: "spawn",
+    params: { profile: "coding", prompt: "never run", description: 42 },
+  };
+  const first = await h.request(input);
+  assert.equal(first[0].value.error.code, "invalid_request");
+  assert.equal(h.events.filter((e) => e.name === "multiagent:v1:run:terminal").length, 0);
+  assert.equal((await h.request(input)).length, 1);
+  const other = await h.request(input, "other-parent");
+  assert.equal(other.length, 2);
+  assert.equal(other[1].value.error.code, "invalid_request");
+  assert.equal(
+    (await h.bus("capabilities")).result.profiles.coding.unsupported.resume.length > 0,
+    true,
+  );
 });
 
 test("real Pi acknowledges a running steer without equating it with delivery", {
@@ -150,7 +195,36 @@ test("real Pi acknowledges a running steer without equating it with delivery", {
   }
 });
 
-for (const mode of ["accepted", "rejected", "forced", "cooperative", "late"]) {
+test("real Pi abort after prompt acceptance leaves an uncertain stopped record", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture(3000);
+  try {
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args,
+    });
+    const { id } = (
+      await h.call("subagent", { profile: "coding", prompt: "work", foreground: false })
+    ).details;
+    for (let i = 0; i < 200 && !h.events.some((e) => e.value.phase === "running"); i++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+      h.events.some((e) => e.value.phase === "running"),
+      true,
+    );
+    assert.equal((await h.call("abort_subagent", { id })).details.accepted, true);
+    const result = await h.call("get_subagent_result", { id, timeoutMs: 8000 });
+    assert.equal(result.details.timedOut, false);
+    assert.equal(result.details.records[0].status, "stopped");
+    assert.equal(result.details.records[0].outcome.kind, "uncertain");
+  } finally {
+    await f.close();
+  }
+});
+
+for (const mode of ["accepted", "rejected", "forced", "cooperative", "late", "mismatch"]) {
   test(`owned RPC process: ${mode} control is distinct from outcome`, {
     timeout: 8000,
   }, async () => {
@@ -168,8 +242,8 @@ for (const mode of ["accepted", "rejected", "forced", "cooperative", "late"]) {
             if(r.type==='steer') {reply({disposition:'queued'},${mode !== "rejected"});
               if(${mode === "accepted"}) setTimeout(()=>{process.stdout.write(JSON.stringify({type:'turn_start'})+'\\n');},40);}
             if(r.type==='clear_queue') reply();
-            if(r.type==='abort') {reply(); if(${mode === "cooperative"}) process.exit(0);
-              if(${mode === "late"}) setTimeout(()=>process.stdout.write(JSON.stringify({type:'agent_settled'})+'\\n'),600);}
+            if(r.type==='abort') {if(${mode === "mismatch"})process.stdout.write(JSON.stringify({type:'response',id:'wrong-id',command:'abort',success:true})+'\\n');else reply(); if(${mode === "cooperative"}) process.exit(0);
+              if(${mode === "late"}) setTimeout(()=>{fs.writeFileSync('late-seen','1');process.stdout.write(JSON.stringify({type:'agent_settled'})+'\\n')},150);}
           }
         });
         if(${mode !== "cooperative"}) setInterval(()=>{},10000);`,
@@ -192,14 +266,10 @@ for (const mode of ["accepted", "rejected", "forced", "cooperative", "late"]) {
         if (mode === "rejected")
           assert.equal(steering.details.error.code, "unsupported_capability");
         if (mode === "accepted") {
-          assert.equal(
-            h.events.some((e) => e.value.phase === "steer_delivered"),
-            false,
-          );
           await new Promise((r) => setTimeout(r, 100));
           assert.equal(
             h.events.some((e) => e.value.phase === "steer_delivered"),
-            true,
+            false,
           );
         }
       }
@@ -209,6 +279,10 @@ for (const mode of ["accepted", "rejected", "forced", "cooperative", "late"]) {
       assert.equal(result.details.timedOut, false);
       assert.equal(result.details.records[0].status, "stopped");
       assert.equal(result.details.records[0].outcome.kind, "uncertain");
+      if (mode === "mismatch")
+        assert.equal(result.details.records[0].outcome.error.code, "transport_lost");
+      if (mode === "late")
+        assert.equal(await readFile(path.join(f.directory, "late-seen"), "utf8"), "1");
       assert.equal(h.events.filter((e) => e.name === "multiagent:v1:run:terminal").length, 1);
       assert.equal(
         (await h.call("steer_subagent", { id, message: "too late" })).details.error.code,
@@ -242,6 +316,73 @@ test("wait deadlines and unsupported turn limits remain distinct", { timeout: 80
     );
     const result = await h.call("get_subagent_result", { id, timeoutMs: 3000 });
     assert.equal(result.details.records[0].outcome.error.code, "deadline_exceeded");
+    assert.equal(result.details.records[0].outcome.kind, "uncertain");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a real Pi child behind a blocked RPC abort is force-reaped", { timeout: 15000 }, async () => {
+  const f = await fixture(3000);
+  const cli = path.join(
+    path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"))),
+    "cli.js",
+  );
+  try {
+    const wrapper = path.join(f.directory, "blocked.cjs");
+    await writeFile(
+      wrapper,
+      `const {spawn}=require('node:child_process');const fs=require('node:fs');
+      fs.writeFileSync('owned.pid',String(process.pid));
+      const child=spawn(process.execPath,[${JSON.stringify(cli)},...process.argv.slice(2)],{cwd:process.cwd(),env:process.env,stdio:['pipe','pipe','pipe']});
+      child.stdout.pipe(process.stdout);child.stderr.pipe(process.stderr);
+      let buffer='';process.stdin.on('data',chunk=>{buffer+=chunk;let i;while((i=buffer.indexOf('\\n'))>=0){const line=buffer.slice(0,i+1);buffer=buffer.slice(i+1);const command=JSON.parse(line);if(command.type!=='clear_queue'&&command.type!=='abort') child.stdin.write(line);}});
+      process.on('SIGTERM',()=>{});setInterval(()=>{},10000);`,
+    );
+    const h = host(
+      {
+        cwd: f.directory,
+        cliPath: wrapper,
+        env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+        args,
+      },
+      { abortGraceMs: 250 },
+    );
+    const { id } = (
+      await h.call("subagent", { profile: "coding", prompt: "work", foreground: false })
+    ).details;
+    for (let i = 0; i < 200 && !h.events.some((e) => e.value.phase === "running"); i++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(
+      h.events.some((e) => e.value.phase === "running"),
+      true,
+    );
+    assert.equal((await h.call("abort_subagent", { id })).details.accepted, true);
+    const result = await h.call("get_subagent_result", { id, timeoutMs: 6000 });
+    assert.equal(result.details.records[0].outcome.kind, "uncertain");
+    assert.equal(result.details.records[0].status, "stopped");
+    const pid = Number(await readFile(path.join(f.directory, "owned.pid"), "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  } finally {
+    await f.close();
+  }
+});
+
+test("hung UI transport is bounded and never reports success", { timeout: 8000 }, async () => {
+  const f = await fixture();
+  try {
+    const script = path.join(f.directory, "hung-ui.cjs");
+    await writeFile(
+      script,
+      `let pending='';process.stdin.on('data',chunk=>{pending+=chunk;let i;while((i=pending.indexOf('\\n'))>=0){const r=JSON.parse(pending.slice(0,i));pending=pending.slice(i+1);if(r.type==='get_state')process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:{}})+'\\n');if(r.type==='prompt'){process.stdout.write(JSON.stringify({type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}})+'\\n');process.stdout.write(JSON.stringify({type:'extension_ui_request',id:'ui-hung',method:'editor'})+'\\n')}}});setInterval(()=>{},10000);`,
+    );
+    const h = host({ cwd: f.directory, cliPath: script }, { abortGraceMs: 200 });
+    const { id } = (
+      await h.call("subagent", { profile: "coding", prompt: "ask", foreground: false })
+    ).details;
+    const result = await h.call("get_subagent_result", { id, timeoutMs: 3000 });
+    assert.equal(result.details.timedOut, false);
+    assert.equal(result.details.records[0].outcome.error.code, "ui_blocked");
     assert.equal(result.details.records[0].outcome.kind, "uncertain");
   } finally {
     await f.close();

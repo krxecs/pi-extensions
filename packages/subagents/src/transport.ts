@@ -110,7 +110,8 @@ export async function runChild(
   let response: "state" | "prompt" | undefined;
   const steering = new Map<string, (accepted: boolean) => void>();
   let aborting = false;
-  let acceptedSteer = false;
+  const abortCommands = new Map<string, "clear_queue" | "abort">();
+  let abortTimer: ReturnType<typeof setTimeout> | undefined;
   let settled = false;
   let handled = false;
   let assistant: Record<string, unknown> | undefined;
@@ -187,13 +188,18 @@ export async function runChild(
         steering.delete(record.id);
         resolveSteer?.(record.command === "steer" && record.success === true);
         if (record.command === "steer" && record.success === true) {
-          acceptedSteer = true;
           progress("steer_accepted");
         }
         return;
       }
-      if (aborting && (record.command === "clear_queue" || record.command === "abort")) {
-        if (record.command === "abort") child.stdin.end();
+      if (typeof record.id === "string" && abortCommands.has(record.id)) {
+        const expectedCommand = abortCommands.get(record.id);
+        abortCommands.delete(record.id);
+        if (record.command !== expectedCommand || typeof record.success !== "boolean") {
+          fail("transport_lost", "Unmatched abort RPC response");
+          return;
+        }
+        if (expectedCommand === "abort") child.stdin.end();
         return;
       }
       const expected =
@@ -267,9 +273,6 @@ export async function runChild(
       } else if (message.role === "toolResult" && message.isError === true) {
         toolError = "Final tool failed";
       }
-    } else if (record.type === "turn_start" && acceptedSteer) {
-      acceptedSteer = false;
-      progress("steer_delivered");
     } else if (record.type === "agent_settled") {
       settled = true;
       finishAfterSettlement();
@@ -336,6 +339,11 @@ export async function runChild(
     // The direct child has exited, but descendants may keep its pipes open.
     exitDrain = setTimeout(() => {
       if (closed || terminal) return;
+      if (aborting) {
+        terminal = true;
+        done();
+        return;
+      }
       if (response || buffer.length || (!settled && !handled))
         fail("transport_lost", "RPC child exited before complete settlement");
       else if (handled && !settled)
@@ -348,6 +356,11 @@ export async function runChild(
   });
   child.on("close", () => {
     if (terminal) return;
+    if (aborting) {
+      terminal = true;
+      done();
+      return;
+    }
     if (response || buffer.length || (!settled && !handled))
       fail("transport_lost", "RPC child exited before complete settlement");
     else if (handled && !settled)
@@ -362,15 +375,25 @@ export async function runChild(
     timeoutMs,
   );
   const abort = () => {
-    if (terminal) return;
+    if (terminal || aborting) return;
     aborting = true;
-    send({ id: randomUUID(), type: "clear_queue" });
-    send({ id: randomUUID(), type: "abort" });
-    // Close the command stream even if the RPC abort reply never arrives.
+    failure = {
+      code: "invalid_state",
+      message: "Child cancellation requested; effects may have occurred",
+    };
+    for (const command of ["clear_queue", "abort"] as const) {
+      const id = randomUUID();
+      abortCommands.set(id, command);
+      send({ id, type: command });
+    }
+    abortTimer = setTimeout(
+      () => fail("invalid_state", "Child cancellation grace expired"),
+      abortGraceMs,
+    );
+    // Closing stdin gives Pi a chance to shut down without waiting for a hung abort reply.
     setTimeout(() => {
       if (!child.stdin.destroyed) child.stdin.end();
     }, 100).unref();
-    fail("invalid_state", "Child cancellation requested; effects may have occurred");
   };
   onControl?.({
     steer: (message) => {
@@ -388,6 +411,7 @@ export async function runChild(
   else issue("get_state");
   await completion;
   clearTimeout(deadline);
+  if (abortTimer) clearTimeout(abortTimer);
   signal.removeEventListener("abort", abort);
   for (const resolveSteer of steering.values()) resolveSteer(false);
   steering.clear();
@@ -414,14 +438,14 @@ export async function runChild(
           }
         : { kind: "observed", result: text };
   if (!closed) {
-    if (!aborting) child.stdin.end();
+    child.stdin.end();
     if (!exited) {
       const awaitExit = async () => {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const didExit = await Promise.race([
           Promise.race([childExit, childClosed]).then(() => true),
           new Promise<false>((resolve) => {
-            timer = setTimeout(() => resolve(false), aborting ? abortGraceMs : graceMs);
+            timer = setTimeout(() => resolve(false), graceMs);
           }),
         ]);
         if (timer) clearTimeout(timer);
