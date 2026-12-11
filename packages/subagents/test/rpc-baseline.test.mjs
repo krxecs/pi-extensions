@@ -1,12 +1,11 @@
-import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { RpcClient } from "@earendil-works/pi-coding-agent";
+import { expect, test } from "vitest";
 import { runProbe } from "./rpc-probe.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
@@ -109,24 +108,29 @@ test("installed extension exposes the foreground subagent but not the feasibilit
     on() {},
     events: { on() {} },
   });
-  assert.deepEqual(tools, ["subagent", "get_subagent_result", "steer_subagent", "abort_subagent"]);
+  expect(tools).toStrictEqual([
+    "subagent",
+    "get_subagent_result",
+    "steer_subagent",
+    "abort_subagent",
+  ]);
 });
 
 test("pinned Pi 1.7.0 RPC child settles after a correlated prompt in a temporary project", {
   timeout: 60000,
 }, async () => {
-  assert.equal(manifest.devDependencies["@earendil-works/pi-coding-agent"], "1.7.0");
-  assert.equal(manifest.devDependencies["@gotgenes/pi-subagents"], "25.0.5");
+  expect(manifest.devDependencies["@earendil-works/pi-coding-agent"]).toBe("1.7.0");
+  expect(manifest.devDependencies["@gotgenes/pi-subagents"]).toBe("25.0.5");
   const project = await fixture();
   try {
     const result = await runProbeInProject(project);
-    assert.equal(result.details.status, "completed");
-    assert.equal(result.details.disposition, "started");
-    assert.equal(result.details.settled, true);
-    assert.equal(result.details.text, "BASELINE_OK");
-    assert.equal(result.isError, undefined);
-    assert.equal(project.requests.length, 1);
-    assert.equal(project.requests[0].url, "/v1/chat/completions");
+    expect(result.details.status).toBe("completed");
+    expect(result.details.disposition).toBe("started");
+    expect(result.details.settled).toBe(true);
+    expect(result.details.text).toBe("BASELINE_OK");
+    expect(result.isError).toBeUndefined();
+    expect(project.requests).toHaveLength(1);
+    expect(project.requests[0].url).toBe("/v1/chat/completions");
   } finally {
     await project.close();
   }
@@ -186,22 +190,17 @@ test("real Pi JSONL matches command IDs and settles after prompt acceptance", {
       );
     });
     const responses = records.filter((r) => r.type === "response");
-    assert.deepEqual(
-      responses.map((r) => [r.id, r.command, r.success]),
-      [
-        ["state-1", "get_state", true],
-        ["prompt-2", "prompt", true],
-      ],
-    );
-    assert.equal(responses[1].data.disposition, "started");
-    assert.equal(
+    expect(responses.map((r) => [r.id, r.command, r.success])).toStrictEqual([
+      ["state-1", "get_state", true],
+      ["prompt-2", "prompt", true],
+    ]);
+    expect(responses[1].data.disposition).toBe("started");
+    expect(
       records.find((r) => r.type === "message_end" && r.message.role === "assistant")?.message
         .stopReason,
-      "stop",
-    );
-    assert.ok(
-      records.findIndex((r) => r.type === "agent_settled") >
-        records.findIndex((r) => r.id === "prompt-2"),
+    ).toBe("stop");
+    expect(records.findIndex((r) => r.type === "agent_settled")).toBeGreaterThan(
+      records.findIndex((r) => r.id === "prompt-2"),
     );
   } finally {
     child.stdin.end();
@@ -217,12 +216,12 @@ test("an accepted RPC prompt that fails at the provider is not reported as succe
   const project = await fixture(400);
   try {
     const result = await runProbeInProject(project);
-    assert.equal(result.details.disposition, "started");
-    assert.equal(result.details.settled, true);
-    assert.equal(result.details.status, "failed");
-    assert.equal(result.isError, true);
-    assert.notEqual(result.details.stopReason, "stop");
-    assert.equal(project.requests.length, 1);
+    expect(result.details.disposition).toBe("started");
+    expect(result.details.settled).toBe(true);
+    expect(result.details.status).toBe("failed");
+    expect(result.isError).toBe(true);
+    expect(result.details.stopReason).not.toBe("stop");
+    expect(project.requests).toHaveLength(1);
   } finally {
     await project.close();
   }
@@ -279,13 +278,13 @@ for (const { name, messages, error } of [
     RpcClient.prototype.stop = async () => {};
     try {
       const result = await runProbe({ cwd: process.cwd(), prompt: "fixture" });
-      assert.equal(result.details.disposition, "started");
-      assert.equal(result.details.settled, true);
-      assert.equal(result.details.stopReason, "stop");
-      assert.equal(result.details.text, "Done");
-      assert.equal(result.details.status, "failed");
-      assert.equal(result.details.error, error);
-      assert.equal(result.isError, true);
+      expect(result.details.disposition).toBe("started");
+      expect(result.details.settled).toBe(true);
+      expect(result.details.stopReason).toBe("stop");
+      expect(result.details.text).toBe("Done");
+      expect(result.details.status).toBe("failed");
+      expect(result.details.error).toBe(error);
+      expect(result.isError).toBe(true);
     } finally {
       for (const [method, original] of Object.entries(originals)) {
         RpcClient.prototype[method] = original;
@@ -313,10 +312,10 @@ test("a stalled RPC command cannot prevent cancellation", { timeout: 10000 }, as
     await within(entered, 5000, "getState was not reached");
     controller.abort();
     const result = await within(resultPromise, 2000, "Tool did not stop a stalled command");
-    assert.equal(result.details.status, "failed");
-    assert.equal(result.details.settled, false);
-    assert.equal(result.isError, true);
-    assert.match(result.details.error, /cancelled or deadline exceeded/);
+    expect(result.details.status).toBe("failed");
+    expect(result.details.settled).toBe(false);
+    expect(result.isError).toBe(true);
+    expect(result.details.error).toMatch(/cancelled or deadline exceeded/);
   } finally {
     RpcClient.prototype.getState = original;
     controller.abort();

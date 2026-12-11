@@ -1,12 +1,11 @@
-import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Value } from "typebox/value";
+import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
@@ -136,18 +135,16 @@ for (const [status, expected] of [
         args,
       });
       const result = await host.run();
-      assert.equal(result.details.status, expected);
-      assert.equal(result.details.parentSessionId, "parent-1");
-      assert.equal(result.details.outcome.kind, "observed");
-      assert.equal(
-        result.details.outcome.error?.code,
+      expect(result.details.status).toBe(expected);
+      expect(result.details.parentSessionId).toBe("parent-1");
+      expect(result.details.outcome.kind).toBe("observed");
+      expect(result.details.outcome.error?.code).toBe(
         expected === "failed" ? "result_invalid" : undefined,
       );
-      if (expected === "completed") assert.equal(result.details.outcome.result, "FOREGROUND_OK");
-      if (status === "tool_error") assert.equal(fixture.requests, 2);
-      assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
-      assert.deepEqual(
-        host.events.map(({ value }) => value.sequence),
+      if (expected === "completed") expect(result.details.outcome.result).toBe("FOREGROUND_OK");
+      if (status === "tool_error") expect(fixture.requests).toBe(2);
+      expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
+      expect(host.events.map(({ value }) => value.sequence)).toStrictEqual(
         host.events.map((_, index) => index + 1),
       );
     } finally {
@@ -208,19 +205,19 @@ test("real Pi rejects executable, cwd and tool overrides before calling subagent
     const errors = records.filter(
       (event) => event.type === "message_end" && event.message?.role === "toolResult",
     );
-    assert.equal(errors.length, 4);
+    expect(errors).toHaveLength(4);
     for (const event of errors) {
-      assert.equal(event.message.isError, true);
-      assert.match(event.message.toolCallId, /^invalid-[0-3]$/);
+      expect(event.message.isError).toBe(true);
+      expect(event.message.toolCallId).toMatch(/^invalid-[0-3]$/);
       const field = ["executable", "cwd", "tools", "tools"][
         Number(event.message.toolCallId.at(-1))
       ];
       const message = JSON.stringify(event.message.content);
-      assert.match(message, /invalid|additional|unexpected|schema/i);
-      assert.match(message, new RegExp(field, "i"));
-      assert.doesNotMatch(message, /Unknown profile/);
+      expect(message).toMatch(/invalid|additional|unexpected|schema/i);
+      expect(message).toMatch(new RegExp(field, "i"));
+      expect(message).not.toMatch(/Unknown profile/);
     }
-    assert.equal(fixture.requests, 2);
+    expect(fixture.requests).toBe(2);
   } finally {
     child.stdin.end();
     child.kill("SIGTERM");
@@ -250,10 +247,10 @@ test("unsupported overrides and capacity reject before a second process starts",
       { timeoutMs: 100 },
     ]) {
       const params = { ...base, ...override };
-      assert.equal(Value.Check(host.parameters, params), true, JSON.stringify(override));
+      expect(Value.Check(host.parameters, params), JSON.stringify(override)).toBe(true);
       const result = await host.run(params);
-      assert.equal(result.details.error.code, "unsupported_capability");
-      assert.equal(result.isError, true);
+      expect(result.details.error.code).toBe("unsupported_capability");
+      expect(result.isError).toBe(true);
     }
     for (const unsupported of [
       { executable: "/other/pi" },
@@ -263,10 +260,10 @@ test("unsupported overrides and capacity reject before a second process starts",
       { tools: { allow: ["bash"], deny: [] } },
       { arbitrary: true },
     ]) {
-      assert.equal(Value.Check(host.parameters, { ...base, ...unsupported }), false);
+      expect(Value.Check(host.parameters, { ...base, ...unsupported })).toBe(false);
     }
     const first = host.run();
-    assert.equal((await host.run()).details.error.code, "capacity_exceeded");
+    expect((await host.run()).details.error.code).toBe("capacity_exceeded");
     await first;
   } finally {
     await fixture.close();
@@ -369,14 +366,13 @@ for (const [name, script, expectedKind, expectedCode] of [
     const fixture = await scriptedHost(script);
     try {
       const result = await fixture.host.run();
-      assert.equal(result.details.outcome.kind, expectedKind);
-      assert.equal(result.details.outcome.error?.code ?? null, expectedCode);
+      expect(result.details.outcome.kind).toBe(expectedKind);
+      expect(result.details.outcome.error?.code ?? null).toBe(expectedCode);
       if (expectedKind === "observed" && expectedCode === null)
-        assert.equal(result.details.outcome.result, "OK");
-      assert.equal(
-        fixture.host.events.filter(({ channel }) => channel.endsWith(":terminal")).length,
-        1,
-      );
+        expect(result.details.outcome.result).toBe("OK");
+      expect(
+        fixture.host.events.filter(({ channel }) => channel.endsWith(":terminal")),
+      ).toHaveLength(1);
     } finally {
       await fixture.close();
     }
@@ -389,7 +385,7 @@ test("a later successful tool result cannot erase an earlier tool failure", asyn
   );
   try {
     const result = await fixture.host.run();
-    assert.equal(result.details.outcome.error?.code, "result_invalid");
+    expect(result.details.outcome.error?.code).toBe("result_invalid");
   } finally {
     await fixture.close();
   }
@@ -405,9 +401,9 @@ test("serialized UTF-8 result is bounded without silently truncating non-ASCII t
     );
     try {
       const result = await fixture.host.run();
-      assert.equal(result.details.outcome.kind, "observed");
-      assert.equal(result.details.outcome.error?.code, valid ? undefined : "result_invalid");
-      assert.equal(result.details.outcome.result, valid ? "🦊".repeat(length) : undefined);
+      expect(result.details.outcome.kind).toBe("observed");
+      expect(result.details.outcome.error?.code).toBe(valid ? undefined : "result_invalid");
+      expect(result.details.outcome.result).toBe(valid ? "🦊".repeat(length) : undefined);
     } finally {
       await fixture.close();
     }
@@ -462,13 +458,13 @@ for (const { name, settled, inheritedPipes, deadline, kind, code } of [
     try {
       const started = Date.now();
       const first = await fixture.host.run();
-      assert.ok(Date.now() - started < 3000, "cleanup must not wait for inherited pipes");
-      assert.equal(first.details.outcome.kind, kind);
-      assert.equal(first.details.outcome.error?.code, code);
-      assert.equal(first.details.outcome.result, settled ? "OK" : undefined);
+      expect(Date.now() - started, "cleanup must not wait for inherited pipes").toBeLessThan(3000);
+      expect(first.details.outcome.kind).toBe(kind);
+      expect(first.details.outcome.error?.code).toBe(code);
+      expect(first.details.outcome.result).toBe(settled ? "OK" : undefined);
       if (settled && inheritedPipes) {
         const second = await fixture.host.run();
-        assert.notEqual(second.details.error?.code, "capacity_exceeded");
+        expect(second.details.error?.code).not.toBe("capacity_exceeded");
       }
     } finally {
       await fixture.close();
@@ -485,10 +481,10 @@ test("deadline survives forced shutdown and the owned child is reaped", {
   );
   try {
     const result = await fixture.host.run();
-    assert.equal(result.details.outcome.kind, "uncertain");
-    assert.equal(result.details.outcome.error?.code, "deadline_exceeded");
+    expect(result.details.outcome.kind).toBe("uncertain");
+    expect(result.details.outcome.error?.code).toBe("deadline_exceeded");
     const pid = Number(await readFile(path.join(fixture.directory, "child.pid"), "utf8"));
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
   } finally {
     await fixture.close();
   }
@@ -502,12 +498,11 @@ test("many short JSONL records are parsed without an aggregate record limit", {
   );
   try {
     const result = await fixture.host.run();
-    assert.equal(result.details.outcome.kind, "observed");
-    assert.equal(result.details.outcome.result, "OK");
-    assert.equal(
+    expect(result.details.outcome.kind).toBe("observed");
+    expect(result.details.outcome.result).toBe("OK");
+    expect(
       fixture.host.events.filter(({ channel }) => channel.endsWith(":update")).length <= 65,
-      true,
-    );
+    ).toBe(true);
   } finally {
     await fixture.close();
   }
@@ -518,10 +513,10 @@ test("real Pi CLI startup failure reports one observed terminal", { timeout: 100
   try {
     const host = harness({ cwd: path.join(directory, "missing"), cliPath: realCli });
     const result = await host.run();
-    assert.equal(result.details.status, "failed");
-    assert.equal(result.details.outcome.kind, "observed");
-    assert.equal(result.details.outcome.error.code, "startup_failed");
-    assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
+    expect(result.details.status).toBe("failed");
+    expect(result.details.outcome.kind).toBe("observed");
+    expect(result.details.outcome.error.code).toBe("startup_failed");
+    expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -544,9 +539,9 @@ for (const method of ["confirm", "select", "input", "editor"]) {
         args: ["--extension", extension, ...args],
       });
       const result = await host.run({ profile: "coding", prompt: "/ask" });
-      assert.equal(result.details.status, "failed");
-      assert.equal(result.details.outcome.error.code, "ui_blocked");
-      assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
+      expect(result.details.status).toBe("failed");
+      expect(result.details.outcome.error.code).toBe("ui_blocked");
+      expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
     } finally {
       await fixture.close();
     }
@@ -562,8 +557,8 @@ test("deadline after prompt dispatch is uncertain and child is reaped", {
   );
   try {
     const result = await fixture.host.run();
-    assert.equal(result.details.outcome.kind, "uncertain");
-    assert.equal(result.details.outcome.error.code, "deadline_exceeded");
+    expect(result.details.outcome.kind).toBe("uncertain");
+    expect(result.details.outcome.error.code).toBe("deadline_exceeded");
   } finally {
     await fixture.close();
   }
@@ -618,9 +613,9 @@ for (const fault of ["crash", "malformed", "truncated", "stdout_loss", "pending"
         args,
       });
       const result = await host.run();
-      assert.equal(result.details.outcome.kind, fault === "pending" ? "observed" : "uncertain");
-      assert.equal(result.details.outcome.error.code, "transport_lost");
-      assert.equal(host.events.filter(({ channel }) => channel.endsWith(":terminal")).length, 1);
+      expect(result.details.outcome.kind).toBe(fault === "pending" ? "observed" : "uncertain");
+      expect(result.details.outcome.error.code).toBe("transport_lost");
+      expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
     } finally {
       await fixture.close();
     }

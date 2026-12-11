@@ -1,13 +1,12 @@
-import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
@@ -144,7 +143,7 @@ async function runProcessHost(...args) {
   const processHost = startProcessHost(...args);
   const result = await processHost.firstLine;
   const [code, signal] = await once(processHost.child, "exit");
-  assert.equal(code, 0, `${signal ?? "process exited"}: ${processHost.getStderr()}`);
+  expect(code, `${signal ?? "process exited"}: ${processHost.getStderr()}`).toBe(0);
   return result;
 }
 
@@ -158,7 +157,7 @@ test("foreground waits for settlement at the maximum configured deadline", {
       { timeoutMs: 3_600_000, abortGraceMs: 60_000 },
     );
     const result = await h.call("subagent", { profile: "coding", prompt: "Reply BACKGROUND_OK" });
-    assert.equal(result.details.status, "completed");
+    expect(result.details.status).toBe("completed");
   } finally {
     await f.close();
   }
@@ -180,22 +179,22 @@ test("real Pi background child retains its outcome; wait timeout never cancels i
       foreground: false,
     });
     const { id } = launched.details;
-    assert.match(id, /^[0-9a-f-]{36}$/);
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
     const short = await h.call("get_subagent_result", { id, timeoutMs: 0 });
-    assert.equal(short.details.timedOut, true);
+    expect(short.details.timedOut).toBe(true);
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
-    assert.equal(result.details.timedOut, false);
-    assert.equal(result.details.records[0].outcome.result, "BACKGROUND_OK");
-    assert.equal((await h.bus("getRecord", { id })).result.outcome.kind, "observed");
-    assert.equal(h.events.filter((event) => event.name === "multiagent:v1:run:terminal").length, 1);
-    assert.deepEqual(
+    expect(result.details.timedOut).toBe(false);
+    expect(result.details.records[0].outcome.result).toBe("BACKGROUND_OK");
+    expect((await h.bus("getRecord", { id })).result.outcome.kind).toBe("observed");
+    expect(h.events.filter((event) => event.name === "multiagent:v1:run:terminal")).toHaveLength(1);
+    expect(
       h.events
         .filter((event) => event.name.startsWith("multiagent:v1:run:"))
         .map((event) => event.value.sequence),
+    ).toStrictEqual(
       h.events.filter((event) => event.name.startsWith("multiagent:v1:run:")).map((_, i) => i + 1),
     );
-    assert.equal(
-      (await h.call("get_subagent_result", { id }, "other-parent")).details.error.code,
+    expect((await h.call("get_subagent_result", { id }, "other-parent")).details.error.code).toBe(
       "unknown_run",
     );
   } finally {
@@ -221,11 +220,11 @@ test("a separate Pi host process restores records and isolates a switched sessio
       started.sessionFile,
       started.id,
     );
-    assert.equal(restored.sessionId, started.sessionId);
-    assert.equal(restored.details.records[0].status, "interrupted");
-    assert.equal(restored.details.records[0].outcome.kind, "uncertain");
-    assert.equal(restored.resume.kind, "refused");
-    assert.match(restored.resume.reason, /Ephemeral RPC session cannot be restored/);
+    expect(restored.sessionId).toBe(started.sessionId);
+    expect(restored.details.records[0].status).toBe("interrupted");
+    expect(restored.details.records[0].outcome.kind).toBe("uncertain");
+    expect(restored.resume.kind).toBe("refused");
+    expect(restored.resume.reason).toMatch(/Ephemeral RPC session cannot be restored/);
 
     const isolated = await runProcessHost(
       "isolate",
@@ -235,8 +234,8 @@ test("a separate Pi host process restores records and isolates a switched sessio
       "-",
       started.id,
     );
-    assert.notEqual(isolated.sessionId, started.sessionId);
-    assert.equal(isolated.details.error.code, "unknown_run");
+    expect(isolated.sessionId).not.toBe(started.sessionId);
+    expect(isolated.details.error.code).toBe("unknown_run");
   } finally {
     if (parentProcess.child.exitCode === null && parentProcess.child.signalCode === null) {
       const exited = once(parentProcess.child, "exit");
@@ -258,7 +257,7 @@ test("session file reopen restores an active child as interrupted and refuses un
     const parent = SessionManager.create(workspace, sessionDir);
     parent.appendMessage({ role: "user", content: "parent fixture", timestamp: Date.now() });
     const sessionFile = parent.getSessionFile();
-    assert.ok(sessionFile);
+    expect(sessionFile).toBeTruthy();
     const profile = {
       cwd: workspace,
       env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
@@ -286,7 +285,7 @@ test("session file reopen restores an active child as interrupted and refuses un
       i++
     )
       await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(
+    expect(
       parent
         .getEntries()
         .some(
@@ -295,35 +294,33 @@ test("session file reopen restores an active child as interrupted and refuses un
             entry.customType === "pixt-subagents:child-record:v1" &&
             entry.data?.status === "running",
         ),
-      true,
-    );
+    ).toBe(true);
 
     const reopened = SessionManager.open(sessionFile);
     const afterRestart = host(profile, {}, reopened);
     const restored = await afterRestart.bus("getRecord", { id }, parentSessionId);
-    assert.equal(reopened.getSessionId(), parentSessionId);
-    assert.equal(restored.result?.status, "interrupted", JSON.stringify(restored));
-    assert.equal(restored.result.outcome.kind, "uncertain");
-    assert.match(restored.result.outcome.error.message, /outcome is uncertain/);
+    expect(reopened.getSessionId()).toBe(parentSessionId);
+    expect(restored.result?.status, JSON.stringify(restored)).toBe("interrupted");
+    expect(restored.result.outcome.kind).toBe("uncertain");
+    expect(restored.result.outcome.error.message).toMatch(/outcome is uncertain/);
     const refused = await afterRestart.bus(
       "resume",
       { id, prompt: "do not replay" },
       parentSessionId,
     );
-    assert.equal(refused.result.kind, "refused");
-    assert.match(refused.result.reason, /Ephemeral RPC session cannot be restored/);
+    expect(refused.result.kind).toBe("refused");
+    expect(refused.result.reason).toMatch(/Ephemeral RPC session cannot be restored/);
     const missingProfile = host(profile, { profiles: {} }, reopened);
     const profileRefusal = await missingProfile.bus(
       "resume",
       { id, prompt: "resume" },
       parentSessionId,
     );
-    assert.match(profileRefusal.result.reason, /Profile 'coding' is not configured/);
-    assert.equal(
-      (await afterRestart.bus("getRecord", { id }, "other-parent")).error.code,
+    expect(profileRefusal.result.reason).toMatch(/Profile 'coding' is not configured/);
+    expect((await afterRestart.bus("getRecord", { id }, "other-parent")).error.code).toBe(
       "unknown_run",
     );
-    assert.equal(
+    expect(
       reopened
         .getEntries()
         .filter(
@@ -332,8 +329,7 @@ test("session file reopen restores an active child as interrupted and refuses un
             entry.customType === "pixt-subagents:child-record:v1" &&
             entry.data?.id === id,
         ).length >= 3,
-      true,
-    );
+    ).toBe(true);
     await beforeRestart.call("abort_subagent", { id }, parentSessionId);
     await beforeRestart.call("get_subagent_result", { id, timeoutMs: 7000 }, parentSessionId);
     await rm(workspace, { recursive: true, force: true });
@@ -343,7 +339,7 @@ test("session file reopen restores an active child as interrupted and refuses un
       { id, prompt: "resume" },
       parentSessionId,
     );
-    assert.match(workspaceRefusal.result.reason, /Original workspace is missing/);
+    expect(workspaceRefusal.result.reason).toMatch(/Original workspace is missing/);
 
     const latestRecord = parent
       .getEntries()
@@ -361,8 +357,7 @@ test("session file reopen restores an active child as interrupted and refuses un
       updatedAt: "not a date",
     });
     const expiredHost = host(profile, {}, SessionManager.open(sessionFile));
-    assert.equal(
-      (await expiredHost.bus("listAgents", {}, parentSessionId)).result.records.length,
+    expect((await expiredHost.bus("listAgents", {}, parentSessionId)).result.records).toHaveLength(
       0,
     );
 
@@ -376,20 +371,17 @@ test("session file reopen restores an active child as interrupted and refuses un
       { directRecordTtlMs: 150 },
       SessionManager.open(sessionFile),
     );
-    assert.equal(
-      (await loadedExpiryHost.bus("listAgents", {}, parentSessionId)).result.records.length,
-      1,
-    );
+    expect(
+      (await loadedExpiryHost.bus("listAgents", {}, parentSessionId)).result.records,
+    ).toHaveLength(1);
     await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.equal(
-      (await loadedExpiryHost.bus("listAgents", {}, parentSessionId)).result.records.length,
-      0,
-    );
-    assert.equal(
+    expect(
+      (await loadedExpiryHost.bus("listAgents", {}, parentSessionId)).result.records,
+    ).toHaveLength(0);
+    expect(
       (await loadedExpiryHost.bus("getRecord", { id: "loaded-expiry" }, parentSessionId)).error
         .code,
-      "unknown_run",
-    );
+    ).toBe("unknown_run");
   } finally {
     await f.close();
   }
@@ -404,14 +396,13 @@ test("invalid bus input cannot dispatch, and request IDs are scoped to parent se
     params: { profile: "coding", prompt: "never run", description: 42 },
   };
   const first = await h.request(input);
-  assert.equal(first[0].value.error.code, "invalid_request");
-  assert.equal(h.events.filter((e) => e.name === "multiagent:v1:run:terminal").length, 0);
-  assert.equal((await h.request(input)).length, 1);
+  expect(first[0].value.error.code).toBe("invalid_request");
+  expect(h.events.filter((e) => e.name === "multiagent:v1:run:terminal")).toHaveLength(0);
+  expect(await h.request(input)).toHaveLength(1);
   const other = await h.request(input, "other-parent");
-  assert.equal(other.length, 2);
-  assert.equal(other[1].value.error.code, "invalid_request");
-  assert.equal(
-    (await h.bus("capabilities")).result.profiles.coding.unsupported.resume.length > 0,
+  expect(other).toHaveLength(2);
+  expect(other[1].value.error.code).toBe("invalid_request");
+  expect((await h.bus("capabilities")).result.profiles.coding.unsupported.resume.length > 0).toBe(
     true,
   );
 });
@@ -435,21 +426,17 @@ test("real Pi acknowledges a running steer without equating it with delivery", {
       if (response.details.accepted) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.equal(
+    expect(
       response.details.accepted,
-      true,
       JSON.stringify({
         response: response.details,
         events: h.events.map((e) => e.value).filter((e) => e.phase),
       }),
-    );
-    assert.equal(
-      h.events.some((e) => e.value.phase === "steer_accepted"),
-      true,
-    );
+    ).toBe(true);
+    expect(h.events.some((e) => e.value.phase === "steer_accepted")).toBe(true);
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
-    assert.equal(result.details.timedOut, false);
-    assert.equal(h.events.filter((e) => e.name === "multiagent:v1:run:terminal").length, 1);
+    expect(result.details.timedOut).toBe(false);
+    expect(h.events.filter((e) => e.name === "multiagent:v1:run:terminal")).toHaveLength(1);
   } finally {
     await f.close();
   }
@@ -470,15 +457,12 @@ test("real Pi abort after prompt acceptance leaves an uncertain stopped record",
     ).details;
     for (let i = 0; i < 200 && !h.events.some((e) => e.value.phase === "running"); i++)
       await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(
-      h.events.some((e) => e.value.phase === "running"),
-      true,
-    );
-    assert.equal((await h.call("abort_subagent", { id })).details.accepted, true);
+    expect(h.events.some((e) => e.value.phase === "running")).toBe(true);
+    expect((await h.call("abort_subagent", { id })).details.accepted).toBe(true);
     const result = await h.call("get_subagent_result", { id, timeoutMs: 8000 });
-    assert.equal(result.details.timedOut, false);
-    assert.equal(result.details.records[0].status, "stopped");
-    assert.equal(result.details.records[0].outcome.kind, "uncertain");
+    expect(result.details.timedOut).toBe(false);
+    expect(result.details.records[0].status).toBe("stopped");
+    expect(result.details.records[0].outcome.kind).toBe("uncertain");
   } finally {
     await f.close();
   }
@@ -522,30 +506,25 @@ for (const mode of ["accepted", "rejected", "forced", "cooperative", "late", "mi
       }
       if (mode === "accepted" || mode === "rejected") {
         const steering = await h.call("steer_subagent", { id, message: "change" });
-        assert.equal(steering.details.accepted, mode === "accepted" ? true : undefined);
-        if (mode === "rejected")
-          assert.equal(steering.details.error.code, "unsupported_capability");
+        expect(steering.details.accepted).toBe(mode === "accepted" ? true : undefined);
+        if (mode === "rejected") expect(steering.details.error.code).toBe("unsupported_capability");
         if (mode === "accepted") {
           await new Promise((r) => setTimeout(r, 100));
-          assert.equal(
-            h.events.some((e) => e.value.phase === "steer_delivered"),
-            false,
-          );
+          expect(h.events.some((e) => e.value.phase === "steer_delivered")).toBe(false);
         }
       }
       const aborted = await h.call("abort_subagent", { id });
-      assert.equal(aborted.details.accepted, true);
+      expect(aborted.details.accepted).toBe(true);
       const result = await h.call("get_subagent_result", { id, timeoutMs: 3000 });
-      assert.equal(result.details.timedOut, false);
-      assert.equal(result.details.records[0].status, "stopped");
-      assert.equal(result.details.records[0].outcome.kind, "uncertain");
+      expect(result.details.timedOut).toBe(false);
+      expect(result.details.records[0].status).toBe("stopped");
+      expect(result.details.records[0].outcome.kind).toBe("uncertain");
       if (mode === "mismatch")
-        assert.equal(result.details.records[0].outcome.error.code, "transport_lost");
+        expect(result.details.records[0].outcome.error.code).toBe("transport_lost");
       if (mode === "late")
-        assert.equal(await readFile(path.join(f.directory, "late-seen"), "utf8"), "1");
-      assert.equal(h.events.filter((e) => e.name === "multiagent:v1:run:terminal").length, 1);
-      assert.equal(
-        (await h.call("steer_subagent", { id, message: "too late" })).details.error.code,
+        expect(await readFile(path.join(f.directory, "late-seen"), "utf8")).toBe("1");
+      expect(h.events.filter((e) => e.name === "multiagent:v1:run:terminal")).toHaveLength(1);
+      expect((await h.call("steer_subagent", { id, message: "too late" })).details.error.code).toBe(
         "invalid_state",
       );
     } finally {
@@ -563,20 +542,16 @@ test("wait deadlines and unsupported turn limits remain distinct", { timeout: 80
       `process.stdin.on('data',d=>{const r=JSON.parse(d.toString());process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:r.type==='prompt'?{disposition:'started'}:{}})+'\\n')});setInterval(()=>{},10000);`,
     );
     const h = host({ cwd: f.directory, cliPath: script }, { timeoutMs: 250 });
-    assert.equal(
+    expect(
       (await h.call("subagent", { profile: "coding", prompt: "x", maxTurns: 1, foreground: false }))
         .details.error.code,
-      "unsupported_capability",
-    );
+    ).toBe("unsupported_capability");
     const { id } = (await h.call("subagent", { profile: "coding", prompt: "x", foreground: false }))
       .details;
-    assert.equal(
-      (await h.call("get_subagent_result", { id, timeoutMs: 0 })).details.timedOut,
-      true,
-    );
+    expect((await h.call("get_subagent_result", { id, timeoutMs: 0 })).details.timedOut).toBe(true);
     const result = await h.call("get_subagent_result", { id, timeoutMs: 3000 });
-    assert.equal(result.details.records[0].outcome.error.code, "deadline_exceeded");
-    assert.equal(result.details.records[0].outcome.kind, "uncertain");
+    expect(result.details.records[0].outcome.error.code).toBe("deadline_exceeded");
+    expect(result.details.records[0].outcome.kind).toBe("uncertain");
   } finally {
     await f.close();
   }
@@ -613,16 +588,13 @@ test("a real Pi child behind a blocked RPC abort is force-reaped", { timeout: 15
     ).details;
     for (let i = 0; i < 200 && !h.events.some((e) => e.value.phase === "running"); i++)
       await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(
-      h.events.some((e) => e.value.phase === "running"),
-      true,
-    );
-    assert.equal((await h.call("abort_subagent", { id })).details.accepted, true);
+    expect(h.events.some((e) => e.value.phase === "running")).toBe(true);
+    expect((await h.call("abort_subagent", { id })).details.accepted).toBe(true);
     const result = await h.call("get_subagent_result", { id, timeoutMs: 6000 });
-    assert.equal(result.details.records[0].outcome.kind, "uncertain");
-    assert.equal(result.details.records[0].status, "stopped");
+    expect(result.details.records[0].outcome.kind).toBe("uncertain");
+    expect(result.details.records[0].status).toBe("stopped");
     const pid = Number(await readFile(path.join(f.directory, "owned.pid"), "utf8"));
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
   } finally {
     await f.close();
   }
@@ -641,9 +613,9 @@ test("hung UI transport is bounded and never reports success", { timeout: 8000 }
       await h.call("subagent", { profile: "coding", prompt: "ask", foreground: false })
     ).details;
     const result = await h.call("get_subagent_result", { id, timeoutMs: 3000 });
-    assert.equal(result.details.timedOut, false);
-    assert.equal(result.details.records[0].outcome.error.code, "ui_blocked");
-    assert.equal(result.details.records[0].outcome.kind, "uncertain");
+    expect(result.details.timedOut).toBe(false);
+    expect(result.details.records[0].outcome.error.code).toBe("ui_blocked");
+    expect(result.details.records[0].outcome.kind).toBe("uncertain");
   } finally {
     await f.close();
   }
@@ -667,7 +639,7 @@ test("opted-in confirmation still refuses nonboolean UI", { timeout: 15000 }, as
       await h.call("subagent", { profile: "coding", prompt: "/ask", foreground: false })
     ).details;
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
-    assert.equal(result.details.records[0].outcome.error.code, "ui_blocked");
+    expect(result.details.records[0].outcome.error.code).toBe("ui_blocked");
   } finally {
     await f.close();
   }
@@ -697,11 +669,8 @@ test("real Pi confirms only for an opted-in profile, without running any untrust
       foreground: false,
     });
     const final = await h.call("get_subagent_result", { id: result.details.id, timeoutMs: 10000 });
-    assert.notEqual(final.details.records[0].outcome.error?.code, "ui_blocked");
-    assert.equal(
-      h.events.some((e) => e.value.phase === "ui_confirmed"),
-      true,
-    );
+    expect(final.details.records[0].outcome.error?.code).not.toBe("ui_blocked");
+    expect(h.events.some((e) => e.value.phase === "ui_confirmed")).toBe(true);
   } finally {
     await f.close();
   }
