@@ -95,3 +95,17 @@ A record contains `id`, `profile`, `parentSessionId`, `status`, `createdAt`, `up
 Direct child records are stored as versioned custom entries in the invoking Pi session. On extension restart, an active or stopping record is restored as `interrupted` with an `uncertain` outcome. A child is never started again automatically. Resume is refused because the current transport cannot restore the ephemeral RPC session. Unload unpublishes the service, removes the request listener, and stops owned children.
 
 Direct records expire seven days after their last state update. This TTL applies only to direct parent-session child records; it does not govern workflow journals. The extension may be configured with `directRecordTtlMs` to override the default duration. Records from another parent session are not visible or controllable.
+
+## Single-step workflows
+
+The `workflow` tool and `/workflow` command accept a version-1 JSON action envelope. This release supports one predeclared step and does not plan instructions or load saved definitions. Project journals require a trusted project and live under `<project>/.pixt/workflows`. User journals live under `~/.pi/agent/workflows`. Later actions find the journal from the current trusted project or user scope, not from a caller-supplied storage path.
+
+Launch example:
+
+```json
+{"version":1,"action":"launch","params":{"scope":"project","plan":{"version":1,"scope":"project","inputs":{},"steps":[{"id":"check","prompt":"Review the changes","profile":"coding","dependsOn":[]}]}}}
+```
+
+Use `status` and `results` with `{id}`. Status returns the frozen plan and attempt state, but omits the result body. Results returns the bounded result or an unavailable marker. `stop` takes `{id}` and is safe to repeat. `/workflow` accepts the same envelope as its command text, for example `/workflow {"version":1,"action":"status","params":{"id":"..."}}`.
+
+The journal records dispatch intent before starting Pi RPC. It uses a reclaimable lease with generation checks, synced journal writes, and a heartbeat while the step runs. After a restart, a dispatched attempt without a terminal observation becomes `uncertain`; the extension does not rerun it. Stop cannot undo side effects. The journal records observations, not exactly-once execution.

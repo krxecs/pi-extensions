@@ -9,6 +9,7 @@ import {
   validateToolResult,
   validateToolSpawn,
   validateToolSteer,
+  workflowParams,
 } from "./contract.js";
 import { claimRequestBus, subscribeRequests } from "./event-api.js";
 import { publishFacade } from "./facade.js";
@@ -20,6 +21,7 @@ import {
   RunFailure,
   RunService,
 } from "./service.js";
+import { WorkflowService } from "./workflow.js";
 
 export type { Method, MethodResults, Params, Reply, Request, ResumeResult } from "./contract.js";
 export type { ResumeOptions, SpawnOptions, SubagentRecord, SubagentsService } from "./facade.js";
@@ -142,6 +144,7 @@ export function createSubagentsExtension(config: Config) {
     const releaseBus = claimRequestBus(pi.events);
     if (!releaseBus) return;
     const service = new RunService(pi, config);
+    const workflows = new WorkflowService(config.profiles);
     let active: { id: string; ctx: ExtensionContext } | undefined;
     let unloaded = false;
     const session = (ctx: ExtensionContext) => {
@@ -171,9 +174,10 @@ export function createSubagentsExtension(config: Config) {
     };
     const unpublish = publishFacade(service, () => parent().id);
     const unsubscribe = subscribeRequests(pi.events, service, config, parent);
-    pi.on("session_start", (_event, ctx) => {
+    pi.on("session_start", async (_event, ctx) => {
       active = undefined;
       active = { id: session(ctx), ctx };
+      await workflows.recover(ctx);
     });
     pi.on("session_shutdown", async () => {
       unloaded = true;
@@ -184,6 +188,50 @@ export function createSubagentsExtension(config: Config) {
       await service.shutdown();
     });
     registerTools(pi, service, session);
+    pi.registerTool({
+      name: "workflow",
+      label: "Workflow",
+      description:
+        "Launch, inspect, retrieve results from, or stop a versioned single-step predeclared workflow.",
+      parameters: workflowParams,
+      execute(_id, input, _signal, _onUpdate, ctx) {
+        return toolResult(async () => {
+          const request = validateJsonPayload(workflowParams, input);
+          const parent = session(ctx);
+          try {
+            return {
+              version: 1,
+              action: request.action,
+              ok: true,
+              result: await workflows.action(request, ctx, parent),
+            };
+          } catch (cause) {
+            const error = runError(cause);
+            return { version: 1, action: request.action, ok: false, error };
+          }
+        });
+      },
+    });
+    if (typeof pi.registerCommand === "function")
+      pi.registerCommand("workflow", {
+        description: "Control a workflow using a JSON version-1 action envelope",
+        handler: async (args, ctx) => {
+          try {
+            const request = validateJsonPayload(workflowParams, JSON.parse(args));
+            const result = await workflows.action(request, ctx, session(ctx));
+            ctx.ui.notify(
+              JSON.stringify({ version: 1, action: request.action, ok: true, result }),
+              "info",
+            );
+          } catch (cause) {
+            const error = runError(cause);
+            ctx.ui.notify(
+              JSON.stringify({ version: 1, action: "unknown", ok: false, error }),
+              "error",
+            );
+          }
+        },
+      });
   };
 }
 export default function subagents(pi: ExtensionAPI): void {

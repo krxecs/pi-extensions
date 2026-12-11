@@ -7,7 +7,7 @@ const handlers = new Map();
 const events = new Map();
 const emitted = [];
 const manager =
-  mode === "spawn" || mode === "isolate"
+  mode === "spawn" || mode === "isolate" || mode === "workflow-spawn" || mode === "workflow-inspect"
     ? SessionManager.create(cwd, sessionDir)
     : SessionManager.open(sessionFile);
 manager.appendMessage({
@@ -37,9 +37,46 @@ createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300 })({
     },
   },
 });
-const ctx = { sessionManager: manager };
+const ctx = { cwd, isProjectTrusted: () => true, sessionManager: manager };
 await handlers.get("session_start")({}, ctx);
-if (mode === "spawn") {
+if (mode === "workflow-spawn") {
+  const result = await tools.get("workflow").execute(
+    "workflow-spawn",
+    {
+      version: 1,
+      action: "launch",
+      params: {
+        scope: "project",
+        plan: {
+          version: 1,
+          scope: "project",
+          inputs: {},
+          steps: [
+            { id: "crash-window", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] },
+          ],
+        },
+      },
+    },
+    new AbortController().signal,
+    undefined,
+    ctx,
+  );
+  console.log(
+    JSON.stringify({ id: result.details.result.id, sessionFile: manager.getSessionFile() }),
+  );
+  setInterval(() => {}, 60_000);
+} else if (mode === "workflow-inspect") {
+  const result = await tools
+    .get("workflow")
+    .execute(
+      "workflow-inspect",
+      { version: 1, action: "status", params: { id: runId } },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+  console.log(JSON.stringify({ status: result.details.result }));
+} else if (mode === "spawn") {
   const started = await tools
     .get("subagent")
     .execute(

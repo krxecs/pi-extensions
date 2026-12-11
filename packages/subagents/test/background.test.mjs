@@ -15,7 +15,9 @@ async function fixture(delayMs = 0) {
   const directory = await mkdtemp(path.join(tmpdir(), "background-"));
   const agentDir = path.join(directory, "agent");
   await mkdir(agentDir);
+  let requests = 0;
   const server = createServer((_req, res) => {
+    requests++;
     res.writeHead(200, { "content-type": "text/event-stream" });
     setTimeout(
       () =>
@@ -30,6 +32,7 @@ async function fixture(delayMs = 0) {
   return {
     directory,
     agentDir,
+    requests: () => requests,
     close: async () => {
       await new Promise((resolve) => server.close(resolve));
       await rm(directory, { recursive: true, force: true });
@@ -69,8 +72,24 @@ function host(profile, config = {}, persistedEntries = []) {
   return {
     events,
     persistedEntries,
+    async start(sessionId = "parent-1") {
+      await handlers.get("session_start")(
+        {},
+        {
+          cwd: profile.cwd,
+          isProjectTrusted: () => true,
+          sessionManager: {
+            getSessionId: () => sessionId,
+            getEntries: entries,
+            appendCustomEntry: append,
+          },
+        },
+      );
+    },
     async call(name, params, sessionId = "parent-1") {
       return tools.get(name).execute("call", params, new AbortController().signal, undefined, {
+        cwd: profile.cwd,
+        isProjectTrusted: () => true,
         sessionManager: {
           getSessionId: () => sessionId,
           getEntries: entries,
@@ -114,12 +133,21 @@ const processHostScript = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "session-host.mjs",
 );
-function startProcessHost(mode, cwd, sessionDir, agentDir, sessionFile = "-", runId = "-") {
+function startProcessHost(
+  mode,
+  cwd,
+  sessionDir,
+  agentDir,
+  sessionFile = "-",
+  runId = "-",
+  detached = false,
+) {
   const child = spawn(
     process.execPath,
     [processHostScript, mode, cwd, sessionDir, agentDir, sessionFile, runId],
     {
       stdio: ["ignore", "pipe", "pipe"],
+      detached,
     },
   );
   let stderr = "";
@@ -147,6 +175,146 @@ async function runProcessHost(...args) {
   expect(code, `${signal ?? "process exited"}: ${processHost.getStderr()}`).toBe(0);
   return result;
 }
+
+test("a predeclared workflow journals intent and keeps full results out of status", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture(1500);
+  try {
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args,
+    });
+    const launched = await h.call("workflow", {
+      version: 1,
+      action: "launch",
+      params: {
+        scope: "project",
+        plan: {
+          version: 1,
+          scope: "project",
+          inputs: {},
+          steps: [{ id: "only", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] }],
+        },
+      },
+    });
+    expect(launched.details.ok).toBe(true);
+    const { id } = launched.details.result;
+    const runningStatus = await h.call("workflow", {
+      version: 1,
+      action: "status",
+      params: { id },
+    });
+    expect(runningStatus.details.result.state).toBe("active");
+    await h.start("competing-controller");
+    const stillRunning = await h.call("workflow", { version: 1, action: "status", params: { id } });
+    expect(stillRunning.details.result.state).toBe("active");
+    let status;
+    for (let i = 0; i < 300; i++) {
+      status = await h.call("workflow", {
+        version: 1,
+        action: "status",
+        params: { id },
+      });
+      if (status.details.result?.state === "completed") break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(status.details.result.state).toBe("completed");
+    expect(status.details.result.steps[0]).not.toHaveProperty("result");
+    const results = await h.call("workflow", {
+      version: 1,
+      action: "results",
+      params: { id },
+    });
+    expect(results.details.result.items[0].result).toBe("BACKGROUND_OK");
+    const journal = JSON.parse(
+      await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
+    );
+    expect(journal.attempt.intentAt).toBeTruthy();
+    expect(journal.attempt.state).toBe("succeeded_observed");
+
+    // Simulate restart after durable dispatch intent but before terminal observation.
+    journal.state = "active";
+    journal.attempt.state = "running";
+    delete journal.attempt.observation;
+    await writeFile(
+      path.join(f.directory, ".pixt", "workflows", `${id}.json`),
+      JSON.stringify(journal),
+    );
+    await h.start("restarted-session");
+    const recovered = await h.call("workflow", { version: 1, action: "status", params: { id } });
+    expect(recovered.details).toMatchObject({ ok: true });
+    expect(recovered.details.result.state).toBe("interrupted");
+    expect(recovered.details.result.steps[0].state).toBe("uncertain");
+    expect(recovered.details.result.steps[0].attemptId).toBe(journal.attempt.id);
+    const repeatedStop = await h.call("workflow", { version: 1, action: "stop", params: { id } });
+    expect(repeatedStop.details.result.state).toBe("interrupted");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a Pi host crash after workflow dispatch restores uncertainty without retry", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture(5000);
+  const workspace = path.join(f.directory, "workflow-crash-project");
+  const sessionDir = path.join(f.directory, "workflow-crash-sessions");
+  await mkdir(workspace);
+  const parentProcess = startProcessHost(
+    "workflow-spawn",
+    workspace,
+    sessionDir,
+    f.agentDir,
+    "-",
+    "-",
+    true,
+  );
+  try {
+    const started = await parentProcess.firstLine;
+    for (let i = 0; i < 500 && f.requests() === 0; i++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(f.requests()).toBeGreaterThan(0);
+    const journalPath = path.join(workspace, ".pixt", "workflows", `${started.id}.json`);
+    const beforeCrash = JSON.parse(await readFile(journalPath, "utf8"));
+    expect(beforeCrash.attempt.intentAt).toBeTruthy();
+    expect(beforeCrash.attempt.state).toBe("running");
+    const competingController = await runProcessHost(
+      "workflow-inspect",
+      workspace,
+      sessionDir,
+      f.agentDir,
+      "-",
+      started.id,
+    );
+    expect(competingController.status.state).toBe("active");
+
+    const exited = once(parentProcess.child, "exit");
+    process.kill(-parentProcess.child.pid, "SIGKILL");
+    await exited;
+    const requestCount = f.requests();
+    const recovered = await runProcessHost(
+      "workflow-inspect",
+      workspace,
+      sessionDir,
+      f.agentDir,
+      started.sessionFile,
+      started.id,
+    );
+    expect(recovered.status.state).toBe("interrupted");
+    expect(recovered.status.steps[0].state).toBe("uncertain");
+    expect(recovered.status.steps[0].attemptId).toBe(beforeCrash.attempt.id);
+    expect(f.requests()).toBe(requestCount);
+  } finally {
+    if (parentProcess.child.exitCode === null && parentProcess.child.signalCode === null) {
+      const exited = once(parentProcess.child, "exit");
+      process.kill(-parentProcess.child.pid, "SIGKILL");
+      await exited;
+    }
+    await f.close();
+  }
+});
 
 test("foreground waits for settlement at the maximum configured deadline", {
   timeout: 8000,

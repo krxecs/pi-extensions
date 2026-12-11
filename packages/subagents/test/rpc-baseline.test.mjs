@@ -115,6 +115,7 @@ test("installed extension exposes the foreground subagent but not the feasibilit
     "get_subagent_result",
     "steer_subagent",
     "abort_subagent",
+    "workflow",
   ]);
 });
 
