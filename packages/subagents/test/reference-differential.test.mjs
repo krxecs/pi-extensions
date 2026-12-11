@@ -1,0 +1,171 @@
+import { readFile } from "node:fs/promises";
+import { expect, test } from "vitest";
+
+const referenceEntry = new URL(import.meta.resolve("@gotgenes/pi-subagents"));
+const { SubagentEventsObserver } = await import(
+  new URL("../observation/subagent-events-observer.ts", referenceEntry)
+);
+const { SteerTool } = await import(new URL("../tools/steer-tool.ts", referenceEntry));
+const { SessionLifecycleHandler } = await import(
+  new URL("../handlers/lifecycle.ts", referenceEntry)
+);
+const { AgentTool } = await import(new URL("../tools/agent-tool.ts", referenceEntry));
+const { AgentTypeRegistry } = await import(new URL("../config/agent-types.ts", referenceEntry));
+const { createChildLifecyclePublisher } = await import(
+  new URL("../lifecycle/child-lifecycle.ts", referenceEntry)
+);
+const fixture = JSON.parse(
+  await readFile(new URL("./fixtures/reference-25.0.5-events.json", import.meta.url), "utf8"),
+);
+
+const makeRecord = (overrides = {}) => ({
+  id: "fixture-1",
+  type: "coding",
+  description: "fixture task",
+  isBackground: true,
+  status: "completed",
+  result: "done",
+  error: undefined,
+  turnBudget: undefined,
+  toolUses: 2,
+  startedAt: 1000,
+  completedAt: 1250,
+  lifetimeUsage: { input: 11, output: 7, cacheWrite: 2 },
+  compactionCount: 0,
+  isTerminalError: () => false,
+  ...overrides,
+});
+
+function observerFor(events) {
+  return new SubagentEventsObserver({
+    emit: (channel, data) => events.push({ channel, data }),
+    appendEntry: () => {},
+    notifications: {
+      sendCompletion: () => {},
+      sendUpdate: () => {},
+      sendWorkspaceNotice: () => {},
+      dispose: () => {},
+    },
+  });
+}
+
+function captureReferenceChildScenario(scenario) {
+  const events = [];
+  const lifecycle = createChildLifecyclePublisher((channel, data) =>
+    events.push({ channel, data }),
+  );
+  if (scenario === "steer" || scenario === "restart") return events;
+  lifecycle.spawning({ agentName: "coding", parentSessionId: "parent-1" });
+  lifecycle.sessionCreated({ sessionId: "child-1", parentSessionId: "parent-1" });
+  lifecycle.bound({ sessionId: "child-1", parentSessionId: "parent-1" });
+  if (scenario !== "failure") {
+    lifecycle.completed({ sessionDir: "/tmp/child-1", agentName: "coding" });
+  }
+  lifecycle.disposed({ sessionId: "child-1" });
+  return events;
+}
+
+async function captureReferenceScenario(scenario) {
+  const events = [];
+  const observer = observerFor(events);
+  const record = makeRecord();
+  switch (scenario) {
+    case "success":
+      observer.onSubagentCreated(record);
+      observer.onSubagentRunStarted(record, "initial");
+      observer.onSubagentRunFinished(record, "initial");
+      break;
+    case "failure": {
+      const failed = makeRecord({
+        status: "error",
+        result: undefined,
+        error: "fixture failure",
+        isTerminalError: () => true,
+      });
+      observer.onSubagentCreated(failed);
+      observer.onSubagentRunStarted(failed, "initial");
+      observer.onSubagentRunFinished(failed, "initial");
+      break;
+    }
+    case "abort": {
+      const stopped = makeRecord({ status: "stopped", result: undefined });
+      observer.onSubagentCreated(stopped);
+      observer.onSubagentRunStarted(stopped, "initial");
+      observer.onSubagentRunFinished(stopped, "initial");
+      break;
+    }
+    case "steer": {
+      const steerTool = new SteerTool(
+        { getRecord: () => record },
+        { emit: (channel, data) => events.push({ channel, data }) },
+      );
+      record.steer = async () => ({ kind: "delivered" });
+      record.getContextPercent = () => null;
+      await steerTool.execute("fixture-call", { agent_id: record.id, message: "change course" });
+      break;
+    }
+    case "restart": {
+      const lifecycle = new SessionLifecycleHandler(
+        { setSessionContext: () => {}, clearSessionContext: () => {} },
+        { clearCompleted: async () => {}, abortAll: () => {}, dispose: async () => {} },
+        () => {},
+        () => {},
+      );
+      await lifecycle.handleSessionStart({}, {});
+      break;
+    }
+    default:
+      throw new Error(`Unknown reference scenario: ${scenario}`);
+  }
+  return events;
+}
+
+function normalize(value) {
+  if (value === undefined) return { $undefined: true };
+  if (Array.isArray(value)) return value.map(normalize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalize(item)]));
+  }
+  return value;
+}
+
+test("pinned reference spawn tool schema matches the checked-in argument inventory", () => {
+  const referenceTool = new AgentTool(
+    {},
+    {
+      buildSnapshot: () => ({}),
+      getModelInfo: () => undefined,
+      getSessionInfo: () => ({ parentSessionFile: "", parentSessionId: "" }),
+    },
+    { defaultMaxTurns: undefined, maxConcurrent: 1 },
+    new AgentTypeRegistry(() => new Map()),
+    "/tmp",
+  ).toToolDefinition();
+  const schema = referenceTool.parameters;
+  expect(Object.keys(schema.properties).sort()).toEqual(
+    fixture.toolArgumentGaps.referenceSpawn.map((name) => name.replace(/\?$/, "")).sort(),
+  );
+  expect(schema.required.sort()).toEqual(["description", "prompt", "subagent_type"]);
+  expect(
+    Object.fromEntries(
+      Object.entries(schema.properties).map(([name, property]) => [
+        name,
+        `${property.type}${schema.required.includes(name) ? "" : "?"}`,
+      ]),
+    ),
+  ).toEqual(fixture.toolArgumentGaps.referenceSpawnTypes);
+});
+
+test("pinned reference observer produces the checked-in differential traces", async () => {
+  const scenarios = Object.keys(fixture.referenceTraces);
+  expect(scenarios).toEqual(["success", "failure", "abort", "steer", "restart"]);
+  for (const scenario of scenarios) {
+    expect(normalize(await captureReferenceScenario(scenario)), scenario).toEqual(
+      fixture.referenceTraces[scenario].events,
+    );
+    expect(
+      normalize(captureReferenceChildScenario(scenario)),
+      `${scenario} child lifecycle`,
+    ).toEqual(fixture.referenceTraces[scenario].childEvents);
+  }
+});

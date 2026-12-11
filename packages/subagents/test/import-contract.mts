@@ -1,4 +1,7 @@
-import type { SubagentRecord as ReferenceSubagentRecord } from "@gotgenes/pi-subagents";
+import type {
+  SubagentRecord as ReferenceSubagentRecord,
+  SubagentsService as ReferenceSubagentsService,
+} from "@gotgenes/pi-subagents";
 import {
   getSubagentsService,
   type Reply,
@@ -29,6 +32,12 @@ export function verifyReferenceRecordIsNotDropIn(record: SubagentRecord) {
   // @ts-expect-error Native v1 records are not reference SubagentRecord values.
   const referenceRecord: ReferenceSubagentRecord = record;
   return referenceRecord;
+}
+
+export function verifyReferenceServiceIsNotDropIn(service: SubagentsService) {
+  // @ts-expect-error Native v1 service types are not the reference service facade.
+  const referenceService: ReferenceSubagentsService = service;
+  return referenceService;
 }
 
 export function readReferenceOnlyField(record: SubagentRecord) {

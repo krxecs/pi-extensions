@@ -16,6 +16,14 @@ const referenceFixture = JSON.parse(
   await readFile(new URL("./fixtures/reference-25.0.5-events.json", import.meta.url), "utf8"),
 );
 const hosts = [];
+const referenceChannels = new Set(referenceFixture.notEmitted.map(({ channel }) => channel));
+function expectNoReferenceEvents(h, scenario, from = 0) {
+  const actual = h.emitted
+    .slice(from)
+    .filter(({ name }) => referenceChannels.has(name))
+    .map(({ name, value }) => ({ channel: name, data: value }));
+  expect(actual, scenario).toEqual(referenceFixture.referenceTraces[scenario].piReferenceEvents);
+}
 function host(config = {}, bus) {
   let sessionId = "parent-1";
   const ctx = { sessionManager: { getSessionId: () => sessionId } };
@@ -261,6 +269,19 @@ test("direct tools expose only supported argument names and reject reference opt
   const get = h.tools.get("get_subagent_result");
   const steer = h.tools.get("steer_subagent");
   const args = { profile: "coding", prompt: "work", description: "label", foreground: false };
+  const nativeSpawn = spawn.parameters.anyOf[0];
+  expect(Object.keys(nativeSpawn.properties).sort()).toEqual(
+    [...referenceFixture.toolArgumentGaps.piSpawn].sort(),
+  );
+  expect(nativeSpawn.required.sort()).toEqual(["profile", "prompt"]);
+  expect(
+    Object.fromEntries(
+      Object.entries(nativeSpawn.properties).map(([name, property]) => [
+        name,
+        `${property.type}${nativeSpawn.required.includes(name) ? "" : "?"}`,
+      ]),
+    ),
+  ).toEqual(referenceFixture.toolArgumentGaps.piSpawnTypes);
   expect(
     Value.Check(spawn.parameters, {
       subagent_type: "coding",
@@ -435,7 +456,7 @@ test("a successful run exposes exact public records and bounded ordered tagged u
         capabilities: { referenceEvents: [] },
       },
     });
-    expect(h.emitted.some(({ name }) => name.startsWith("subagents:"))).toBe(false);
+    expectNoReferenceEvents(h, "success");
   } finally {
     await close();
   }
@@ -468,6 +489,7 @@ test("reference compatibility fixture stays pinned and all unverified channels r
 test("an abnormal child exit after settlement does not emit a successful terminal event", async () => {
   const { h, close } = await rpcFixture();
   try {
+    const scenarioStart = h.emitted.length;
     await h.request(request("crash", "spawn", { profile: "coding", prompt: "crash-after-settle" }));
     const { id } = h.replies().at(-1).result;
     await h.request(request("wait-for-crash", "wait", { ids: [id], timeoutMs: 3000 }));
@@ -479,9 +501,47 @@ test("an abnormal child exit after settlement does not emit a successful termina
       error: { code: "transport_lost" },
     });
     expect(terminal[0].value).not.toHaveProperty("result");
+    expectNoReferenceEvents(h, "failure", scenarioStart);
   } finally {
     await close();
   }
+});
+
+test("steer and abort run paths emit no unverified reference channels", async () => {
+  const { h, close } = await rpcFixture();
+  try {
+    await h.request(request("hold", "spawn", { profile: "coding", prompt: "hold" }));
+    const id = h.replies().at(-1).result.id;
+    const service = pkg.getSubagentsService();
+    for (let attempt = 0; attempt < 100 && service.getRecord(id).status !== "running"; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(service.getRecord(id).status).toBe("running");
+
+    const steerStart = h.emitted.length;
+    expect(await service.steer(id, "change course")).toBe(false);
+    expectNoReferenceEvents(h, "steer", steerStart);
+
+    const abortStart = h.emitted.length;
+    expect(service.abort(id)).toBe(true);
+    await h.request(request("wait-abort", "wait", { ids: [id], timeoutMs: 3000 }));
+    expect(
+      h.emitted.filter(({ name }) => name === "multiagent:v1:run:terminal").at(-1).value.status,
+    ).toBe("stopped");
+    expectNoReferenceEvents(h, "abort", abortStart);
+  } finally {
+    await close();
+  }
+});
+
+test("a fresh host restart does not replay reference lifecycle channels", async () => {
+  const previous = host();
+  await previous.start();
+  await previous.shutdown();
+
+  const restarted = host();
+  await restarted.start();
+  expectNoReferenceEvents(restarted, "restart");
 });
 
 test("a consumer can time out before a reply, and unload settles live work without replay", async () => {

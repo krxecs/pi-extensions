@@ -225,6 +225,7 @@ test("a separate Pi host process restores records and isolates a switched sessio
     expect(restored.details.records[0].outcome.kind).toBe("uncertain");
     expect(restored.resume.kind).toBe("refused");
     expect(restored.resume.reason).toMatch(/Ephemeral RPC session cannot be restored/);
+    expect(restored.referenceEvents).toEqual([]);
 
     const isolated = await runProcessHost(
       "isolate",

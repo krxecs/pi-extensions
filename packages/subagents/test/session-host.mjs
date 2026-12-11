@@ -88,6 +88,11 @@ if (mode === "spawn") {
     )?.value?.result;
   }
   console.log(
-    JSON.stringify({ sessionId: manager.getSessionId(), details: result.details, resume }),
+    JSON.stringify({
+      sessionId: manager.getSessionId(),
+      details: result.details,
+      resume,
+      referenceEvents: emitted.filter((event) => event.name.startsWith("subagents:")),
+    }),
   );
 }
