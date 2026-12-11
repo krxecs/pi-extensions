@@ -36,6 +36,7 @@ const cliPath = join(
   "cli.js",
 );
 const maxRecord = 1024 * 1024;
+const maxResultBytes = 64 * 1024;
 const maxProgress = 64;
 const graceMs = 1000;
 const rpcEvents = new Set([
@@ -104,15 +105,19 @@ export async function runChild(
   let assistant: Record<string, unknown> | undefined;
   let toolError: string | undefined;
   let text = "";
+  let resultTooLarge = false;
   let count = 0;
   let buffer = Buffer.alloc(0);
   let failure: RunError | undefined;
   let closing = false;
   let closed = false;
   let exited = false;
-  const reaped = new Promise<void>((resolve) =>
+  let exitDrain: ReturnType<typeof setTimeout> | undefined;
+  const childExit = new Promise<void>((resolve) => child.once("exit", resolve));
+  const childClosed = new Promise<void>((resolve) =>
     child.once("close", () => {
       closed = true;
+      if (exitDrain) clearTimeout(exitDrain);
       resolve();
     }),
   );
@@ -226,11 +231,11 @@ export async function runChild(
               )
               .map((part) => (part as { text: string }).text)
               .join("")
-              .slice(0, maxRecord)
           : "";
+        resultTooLarge = Buffer.byteLength(JSON.stringify(text), "utf8") > maxResultBytes;
         progress("assistant", text);
-      } else if (message.role === "toolResult") {
-        toolError = message.isError === true ? "Final tool failed" : undefined;
+      } else if (message.role === "toolResult" && message.isError === true) {
+        toolError = "Final tool failed";
       }
     } else if (record.type === "agent_settled") {
       settled = true;
@@ -295,6 +300,18 @@ export async function runChild(
   child.on("error", (error) => fail("startup_failed", String(error)));
   child.on("exit", () => {
     exited = true;
+    // The direct child has exited, but descendants may keep its pipes open.
+    exitDrain = setTimeout(() => {
+      if (closed || terminal) return;
+      if (response || buffer.length || (!settled && !handled))
+        fail("transport_lost", "RPC child exited before complete settlement");
+      else if (handled && !settled)
+        fail("result_unavailable", "Prompt was handled without an observable final assistant");
+      else {
+        terminal = true;
+        done();
+      }
+    }, graceMs);
   });
   child.on("close", () => {
     if (terminal) return;
@@ -318,14 +335,14 @@ export async function runChild(
   await completion;
   clearTimeout(deadline);
   signal.removeEventListener("abort", abort);
-  const outcome: Outcome = failure
+  let outcome: Outcome = failure
     ? { kind: dispatched ? "uncertain" : "observed", error: failure }
     : !settled || !assistant
       ? {
           kind: "uncertain",
           error: { code: "result_unavailable", message: "No final assistant at settlement" },
         }
-      : assistant.stopReason !== "stop" || assistant.errorMessage || toolError
+      : assistant.stopReason !== "stop" || assistant.errorMessage || toolError || resultTooLarge
         ? {
             kind: "observed",
             error: {
@@ -333,6 +350,7 @@ export async function runChild(
               message: String(
                 assistant.errorMessage ||
                   toolError ||
+                  (resultTooLarge ? "Serialized assistant result exceeds byte limit" : undefined) ||
                   assistant.stopReason ||
                   "Final assistant failed",
               ).slice(0, 512),
@@ -341,14 +359,32 @@ export async function runChild(
         : { kind: "observed", result: text };
   if (!closed) {
     child.stdin.end();
-    const term = setTimeout(() => {
-      if (!exited) child.kill("SIGKILL");
-    }, graceMs);
-    try {
-      await reaped;
-    } finally {
-      clearTimeout(term);
+    if (!exited) {
+      const awaitExit = async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const didExit = await Promise.race([
+          Promise.race([childExit, childClosed]).then(() => true),
+          new Promise<false>((resolve) => {
+            timer = setTimeout(() => resolve(false), graceMs);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        return didExit;
+      };
+      if (!(await awaitExit())) {
+        child.kill("SIGKILL");
+        if (!(await awaitExit()) && !outcome.error) {
+          outcome = {
+            kind: dispatched ? "uncertain" : "observed",
+            error: { code: "transport_lost", message: "RPC child cleanup incomplete" },
+          };
+        }
+      }
     }
+    if (exitDrain) clearTimeout(exitDrain);
+    child.stdout.destroy();
+    child.stderr.destroy();
+    child.stdin.destroy();
   }
   return outcome;
 }

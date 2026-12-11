@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Value } from "typebox/value";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 async function project(status = 200) {
   const directory = await mkdtemp(path.join(tmpdir(), "subagents-"));
@@ -60,19 +61,7 @@ async function project(status = 200) {
     response.end("data: [DONE]\n\n");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  await writeFile(
-    path.join(agentDir, "models.json"),
-    JSON.stringify({
-      providers: {
-        smoke: {
-          baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
-          api: "openai-completions",
-          apiKey: "test-only",
-          models: [{ id: "smoke-model", contextWindow: 8192, maxTokens: 128 }],
-        },
-      },
-    }),
-  );
+  await writeSmokeProvider(agentDir, server.address().port);
   return {
     directory,
     agentDir,
@@ -123,6 +112,7 @@ async function scriptedHost(script, config) {
   const cliPath = path.join(directory, "cli.cjs");
   await writeFile(cliPath, script);
   return {
+    directory,
     host: harness({ cwd: directory, cliPath }, config),
     close: () => rm(directory, { recursive: true, force: true }),
   };
@@ -390,6 +380,79 @@ for (const [name, script, expectedKind, expectedCode] of [
     }
   });
 }
+
+test("a later successful tool result cannot erase an earlier tool failure", async () => {
+  const fixture = await scriptedHost(
+    `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); const records=r.type==='get_state'?[{type:'response',id:r.id,command:r.type,success:true,data:{}}]:[{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}},{type:'message_end',message:{role:'toolResult',isError:true}},{type:'message_end',message:{role:'toolResult',isError:false}},{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}},{type:'agent_settled'}]; process.stdout.write(records.map(JSON.stringify).join('\\n')+'\\n'); });`,
+  );
+  try {
+    const result = await fixture.host.run();
+    assert.equal(result.details.outcome.error?.code, "result_invalid");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("serialized UTF-8 result is bounded without silently truncating non-ASCII text", async () => {
+  for (const [length, valid] of [
+    [16383, true],
+    [16384, false],
+  ]) {
+    const fixture = await scriptedHost(
+      `process.stdin.on('data', d => { const r=JSON.parse(d.toString()); const records=r.type==='get_state'?[{type:'response',id:r.id,command:r.type,success:true,data:{}}]:[{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}},{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'🦊'.repeat(${length})}]}},{type:'agent_settled'}]; process.stdout.write(records.map(JSON.stringify).join('\\n')+'\\n'); });`,
+    );
+    try {
+      const result = await fixture.host.run();
+      assert.equal(result.details.outcome.kind, "observed");
+      assert.equal(result.details.outcome.error?.code, valid ? undefined : "result_invalid");
+      assert.equal(result.details.outcome.result, valid ? "🦊".repeat(length) : undefined);
+    } finally {
+      await fixture.close();
+    }
+  }
+});
+
+test("exited child with inherited open pipes cannot hold a slot forever", {
+  timeout: 8000,
+}, async () => {
+  const fixture = await scriptedHost(
+    `const {spawn}=require('node:child_process'); process.stdin.on('data', d => { const r=JSON.parse(d.toString()); const records=r.type==='get_state'?[{type:'response',id:r.id,command:r.type,success:true,data:{}}]:[{type:'response',id:r.id,command:'prompt',success:true,data:{disposition:'started'}},{type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'OK'}]}},{type:'agent_settled'}]; process.stdout.write(records.map(JSON.stringify).join('\\n')+'\\n'); if(r.type==='prompt') { spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:['ignore','inherit','inherit']}).unref(); process.stdin.resume(); } });`,
+    { childSlots: 1 },
+  );
+  try {
+    const started = Date.now();
+    const first = await fixture.host.run();
+    assert.ok(Date.now() - started < 3000, "cleanup must not wait for descendant pipes");
+    assert.equal(first.details.outcome.kind, "observed");
+    assert.equal(first.details.outcome.result, "OK");
+    const second = await fixture.host.run();
+    assert.notEqual(second.details.error?.code, "capacity_exceeded");
+    assert.equal(
+      fixture.host.events.filter(({ channel }) => channel.endsWith(":terminal")).length,
+      2,
+    );
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("deadline survives forced shutdown and the owned child is reaped", {
+  timeout: 8000,
+}, async () => {
+  const fixture = await scriptedHost(
+    `require('node:fs').writeFileSync('child.pid',String(process.pid)); process.stdin.on('data', d => { const r=JSON.parse(d.toString()); process.stdout.write(JSON.stringify({type:'response',id:r.id,command:r.type,success:true,data:r.type==='prompt'?{disposition:'started'}:{}})+'\\n'); if(r.type==='prompt') setInterval(()=>{},10000); });`,
+    { timeoutMs: 200 },
+  );
+  try {
+    const result = await fixture.host.run();
+    assert.equal(result.details.outcome.kind, "uncertain");
+    assert.equal(result.details.outcome.error?.code, "deadline_exceeded");
+    const pid = Number(await readFile(path.join(fixture.directory, "child.pid"), "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  } finally {
+    await fixture.close();
+  }
+});
 
 test("many short JSONL records are parsed without an aggregate record limit", {
   timeout: 10000,
