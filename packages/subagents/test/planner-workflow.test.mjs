@@ -306,7 +306,10 @@ test("a planner deadline expiry fails the launch before any dispatch", {
 }, async () => {
   const f = await fixture({ plannerDelayMs: 3000 });
   try {
-    const h = host(profileFor(f.directory), { planner: true, plannerDeadlineMs: 500 });
+    // The deadline must expire while the planner child is still answering: the fixture holds
+    // the reply for 3000ms, and the child needs well over half a second to cold-start under
+    // load before its first request reaches the fixture.
+    const h = host(profileFor(f.directory), { planner: true, plannerDeadlineMs: 2000 });
     const rejected = await h.call(oneOffLaunch(`${PLAN_MARK} summarize the repository`));
     expect(rejected.details).toMatchObject({
       ok: false,
