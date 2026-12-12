@@ -26,7 +26,7 @@ const spawnOptions = {
   description: Type.Optional(description),
   foreground: Type.Optional(Type.Boolean()),
 };
-const overrides = {
+export const stepOverrideReasons = {
   model: "Per-spawn model selection is not verified on Pi 1.7.0",
   thinking: "Per-spawn thinking selection is not verified on Pi 1.7.0",
   maxTurns: "Transport cannot enforce a turn count",
@@ -35,7 +35,7 @@ const overrides = {
 // Single inventory of advertised unsupported operations. validateSpawn and the
 // facade enforce the subsets that can actually arrive as spawn options.
 const unsupportedReasons = {
-  ...overrides,
+  ...stepOverrideReasons,
   resume: "Ephemeral Pi RPC child session cannot be restored",
   cwd: "Workspace is fixed by the trusted profile",
   tools: "Tool selection is fixed by the trusted profile",
@@ -51,22 +51,31 @@ export const facadeSpawnRejects = [
   "inheritContext",
   "bypassQueue",
 ] as const;
-const workflowStep = object({
-  id,
-  prompt: text,
-  profile: id,
-  dependsOn: Type.Array(id, { maxItems: 0 }),
-});
-const workflowPlan = object({
-  version: Type.Literal(1),
-  scope: Type.Union([Type.Literal("project"), Type.Literal("user")]),
+const workflowScope = Type.Union([Type.Literal("project"), Type.Literal("user")]);
+// Launches name a saved definition; plans live in the definition store and are validated
+// before any lease or dispatch. One-off planning arrives with the planner slice.
+const savedSource = object({
+  kind: Type.Literal("saved"),
+  name: id,
   inputs: Type.Record(Type.String(), Type.Unknown()),
-  steps: Type.Array(workflowStep, { minItems: 1, maxItems: 1 }),
+});
+// Run settings resolve between profile defaults and step settings; same shape as step settings.
+const runSettings = object({
+  cwd: Type.Optional(Type.String({ minLength: 1 })),
+  tools: Type.Optional(
+    object({
+      allow: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 256 }))),
+      deny: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 256 }))),
+    }),
+  ),
 });
 const workflowAction = <A extends string, P extends TSchema>(action: A, params: P) =>
   object({ version: Type.Literal(1), action: Type.Literal(action), params });
 export const workflowParams = Type.Union([
-  workflowAction("launch", object({ scope: workflowPlan.properties.scope, plan: workflowPlan })),
+  workflowAction(
+    "launch",
+    object({ scope: workflowScope, source: savedSource, settings: Type.Optional(runSettings) }),
+  ),
   workflowAction("status", object({ id })),
   workflowAction("results", object({ id })),
   workflowAction("stop", object({ id })),
@@ -246,7 +255,7 @@ export function validateToolSpawn(value: unknown) {
 
 export function validateSpawn(value: unknown) {
   const params = checked(methodParams.spawn, value);
-  rejectOptions(params, Object.keys(overrides));
+  rejectOptions(params, Object.keys(stepOverrideReasons));
   return params;
 }
 

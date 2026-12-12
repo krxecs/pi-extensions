@@ -9,6 +9,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { expectPiDifferential } from "./differential.mjs";
+import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 async function fixture(delayMs = 0) {
@@ -204,18 +205,11 @@ test("a predeclared workflow journals intent and keeps full results out of statu
       env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
       args,
     });
+    await writeSavedDefinition(f.directory, savedDefinition());
     const launched = await h.call("workflow", {
       version: 1,
       action: "launch",
-      params: {
-        scope: "project",
-        plan: {
-          version: 1,
-          scope: "project",
-          inputs: {},
-          steps: [{ id: "only", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] }],
-        },
-      },
+      params: { scope: "project", source: { kind: "saved", name: "only", inputs: {} } },
     });
     expect(launched.details.ok).toBe(true);
     const { id } = launched.details.result;
@@ -349,6 +343,7 @@ test("workflow stop journals one cancellation request and does not retry a dispa
       env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
       args,
     });
+    await writeSavedDefinition(f.directory, savedDefinition());
     const launched = await h.command("workflow", JSON.stringify(launchWorkflow));
     expect(launched).toMatchObject({ ok: true, action: "launch" });
     await expect.poll(f.requests, { timeout: 4500 }).toBe(1);
@@ -381,15 +376,7 @@ test("workflow stop journals one cancellation request and does not retry a dispa
 const launchWorkflow = {
   version: 1,
   action: "launch",
-  params: {
-    scope: "project",
-    plan: {
-      version: 1,
-      scope: "project",
-      inputs: {},
-      steps: [{ id: "only", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] }],
-    },
-  },
+  params: { scope: "project", source: { kind: "saved", name: "only", inputs: {} } },
 };
 
 test("workflow bounds serialized results separately from RPC framing", {
@@ -422,9 +409,8 @@ test("workflow bounds serialized results separately from RPC framing", {
     });
     const limit = 1024 * 1024;
     for (const bytes of [limit, limit + 1]) {
-      const launch = structuredClone(launchWorkflow);
-      launch.params.plan.steps[0].prompt = String(bytes);
-      const { id } = (await h.call("workflow", launch)).details.result;
+      await writeSavedDefinition(f.directory, savedDefinition({ prompt: String(bytes) }));
+      const { id } = (await h.call("workflow", launchWorkflow)).details.result;
       const status = { version: 1, action: "status", params: { id } };
       await expect
         .poll(async () => (await h.call("workflow", status)).details.result.state)

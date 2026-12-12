@@ -96,17 +96,27 @@ Direct child records are stored as versioned custom entries in the invoking Pi s
 
 Direct records expire seven days after their last state update. This TTL applies only to direct parent-session child records; it does not govern workflow journals. The extension may be configured with `directRecordTtlMs` to override the default duration. Records from another parent session are not visible or controllable.
 
-## Single-step workflows
+## Saved workflow definitions
 
-The `workflow` tool and `/workflow` command accept a version-1 JSON action envelope. This release supports one predeclared step and does not plan instructions or load saved definitions. Project journals require a trusted project and live under `<project>/.pixt/workflows`. User journals live in the Pi agent directory under `workflows` (`~/.pi/agent/workflows` by default). Later actions find the journal from the current trusted project or user scope, not from a caller-supplied storage path.
+The `workflow` tool and `/workflow` command accept a version-1 JSON action envelope. Launches reference a saved definition; this release executes a definition's single-step plan and does not plan instructions or execute dependent steps yet. Project journals require a trusted project and live under `<project>/.pixt/workflows`. User journals live in the Pi agent directory under `workflows` (`~/.pi/agent/workflows` by default). Later actions find the journal from the current trusted project or user scope, not from a caller-supplied storage path.
+
+Definitions live under `.pixt/definitions` in a trusted project or `definitions` in the Pi agent directory, as `<name>.json` files bounded to 512 KiB and opened without following symlinks. A project-scope launch prefers the project's definition of a name and falls back to the user's; a user-scope launch reads user storage alone. A definition that exists but is malformed rejects the launch instead of falling back. A definition file looks like:
+
+```json
+{"version":1,"name":"check","scope":"project","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"],"additionalProperties":false},"source":{"kind":"dag","plan":{"version":1,"steps":[{"id":"check","prompt":"Review the changes","profile":"coding","dependsOn":[]}]}}}
+```
 
 Launch example:
 
 ```json
-{"version":1,"action":"launch","params":{"scope":"project","plan":{"version":1,"scope":"project","inputs":{},"steps":[{"id":"check","prompt":"Review the changes","profile":"coding","dependsOn":[]}]}}}
+{"version":1,"action":"launch","params":{"scope":"project","source":{"kind":"saved","name":"check","inputs":{"target":"src"}}}}
 ```
 
-Use `status` and `results` with `{id}`. Status returns the frozen plan and attempt state, but omits the result body. Results returns one item: a result capped at 1 MiB of UTF-8 JSON, or an unavailable marker with any recorded provenance and error. `stop` takes `{id}` and is safe to repeat. A stopped run can still have an uncertain attempt if the child may have acted before it exited. A different controller cannot stop a run while its owner holds the lease. `/workflow` accepts the same envelope as its command text, for example `/workflow {"version":1,"action":"status","params":{"id":"..."}}`.
+Inputs are validated against the definition's `inputSchema` before any child starts. A launch may also carry run settings (`settings`) with `cwd` and `tools` keys. Effective settings resolve from profile defaults, then run settings, then step settings: the most specific explicit allowlist wins and denies union across layers, so deny wins. The resolved allow, deny, workspace, and profile appear in status as effective settings. This is declarative policy, not enforcement: the current Pi RPC release has no tool-policy flags, so declared tools are recorded and shown but not applied to the child process, and tool names are not checked against an inventory. Neither layer is an OS sandbox.
+
+Before dispatch, the journal records the definition identity (name, scope, and a sha256 of the raw file bytes), a snapshot of the validated definition, the validated inputs, and the frozen version-1 plan. A later edit to the definition file cannot change an existing run. Everything is validated and persisted before the first child is dispatched, and the workspace and profile are rechecked immediately before dispatch; a rejected launch starts no child.
+
+Use `status` and `results` with `{id}`. Status returns the frozen plan, definition identity, effective settings, and attempt state, but omits the result body. Results returns one item: a result capped at 1 MiB of UTF-8 JSON, or an unavailable marker with any recorded provenance and error. `stop` takes `{id}` and is safe to repeat. A stopped run can still have an uncertain attempt if the child may have acted before it exited. A different controller cannot stop a run while its owner holds the lease. `/workflow` accepts the same envelope as its command text, for example `/workflow {"version":1,"action":"status","params":{"id":"..."}}`.
 
 The journal records and syncs the frozen plan, origin, execution settings, and dispatch intent before starting Pi RPC. It records the selected profile, working directory, CLI path, confirmation policy, deadlines, and whether the profile supplies arguments or an environment. Raw arguments and environment values are left out because they can contain credentials. Each mutation uses an exclusive lease generation. Another controller can take over after the owner releases the lease or its process exits. This requires a local filesystem with hard links and controllers in the same PID namespace. A suspended owner keeps its lease, and PID reuse can delay recovery. Status and results do not take a lease.
 

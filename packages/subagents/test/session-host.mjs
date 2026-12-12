@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 
 const [mode, cwd, sessionDir, agentDir, sessionFile, runId] = process.argv.slice(2);
 const workflowSpawn = mode.startsWith("workflow-spawn");
@@ -71,6 +72,10 @@ createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300 })({
 const ctx = { cwd, isProjectTrusted: () => true, sessionManager: manager };
 await handlers.get("session_start")({}, ctx);
 if (workflowSpawn) {
+  await writeSavedDefinition(
+    cwd,
+    savedDefinition({ name: "crash-window", stepId: "crash-window" }),
+  );
   const result = await tools.get("workflow").execute(
     "workflow-spawn",
     {
@@ -78,14 +83,7 @@ if (workflowSpawn) {
       action: "launch",
       params: {
         scope: "project",
-        plan: {
-          version: 1,
-          scope: "project",
-          inputs: {},
-          steps: [
-            { id: "crash-window", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] },
-          ],
-        },
+        source: { kind: "saved", name: "crash-window", inputs: {} },
       },
     },
     new AbortController().signal,
