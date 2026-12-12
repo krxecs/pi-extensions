@@ -5,6 +5,13 @@ Mechanical rules live in `biome.json` and the repo gates (`pnpm lint:ci`, `pnpm 
 ## Tests
 
 - Test harnesses are per file. Each `*.test.mjs` owns its host and fixture helpers; extract into a shared module (like `packages/subagents/test/saved-definitions.mjs`) only when a third consumer appears. Two similar harnesses cost less than one shared abstraction with branches.
+- Import exported test fixtures rather than re-reading or hand-crafting the JSON they produce.
+
+## Code
+
+- Share precisely-named helpers instead of duplicating predicates. When the same check appears twice, extract it with a name that states the check (`isVerified`, `provenanceOf`), not a generic wrapper.
+- Name validators for what they do: `validate` checks and reports, `parse` transforms into a typed value. The name must not require opening the function to interpret.
+- Event-to-phase and event-type mappings are total and exhaustive: every known event has exactly one mapping, and unknown inputs fail loudly instead of falling through.
 
 ## Workflow engine (`packages/subagents`)
 
