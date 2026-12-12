@@ -10,6 +10,7 @@ import { MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 
 export const MAX_PLAN_STEPS = 8;
 export const DEFINITION_MAX_BYTES = 512 * 1024;
+export const MAX_INPUT_BYTES = 64 * 1024;
 export const DEFINITION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 
 export type WorkflowScope = "project" | "user";
@@ -20,9 +21,11 @@ export type WorkflowStep = {
   profile: string;
   dependsOn: string[];
   outputSchema?: unknown;
-  settings?: { cwd?: string; tools?: { allow?: string[]; deny?: string[] } };
+  settings?: { cwd?: string; tools?: ToolPolicy };
   resultRefs?: { stepId: string; key?: string }[];
 };
+
+export type ToolPolicy = { allow?: string[]; deny?: string[] };
 
 type PlanSteps = [WorkflowStep, ...WorkflowStep[]];
 
@@ -67,9 +70,24 @@ const STEP_KEYS = new Set([
   "settings",
   "resultRefs",
 ]);
+const SETTINGS_KEYS = new Set(["cwd", "tools"]);
+const TOOLS_KEYS = new Set(["allow", "deny"]);
+const RESULT_REF_KEYS = new Set(["stepId", "key"]);
+const DEFINITION_KEYS = new Set(["version", "name", "scope", "inputSchema", "source"]);
+const SOURCE_KEYS = new Set(["kind", "plan"]);
+const PLAN_KEYS = new Set(["version", "steps"]);
 
 function invalid(message: string): RunFailure {
   return new RunFailure("invalid_request", message);
+}
+
+function rejectUnknownFields(
+  value: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  what: string,
+): void {
+  for (const key of Object.keys(value))
+    if (!allowed.has(key)) throw invalid(`${what} has an unsupported field: ${key}`);
 }
 
 function stringList(value: unknown, what: string): string[] {
@@ -139,12 +157,33 @@ export function validateInputs(inputs: unknown, inputSchema: Record<string, unkn
     throw invalid("Workflow inputs do not match the definition input schema");
 }
 
+/** Validates one declared tool policy object; run and step settings share this shape. */
+export function validateToolPolicy(value: unknown, what: string): ToolPolicy | undefined {
+  if (value === undefined) return undefined;
+  if (!isObjectLike(value)) throw invalid(`${what} must be an object`);
+  rejectUnknownFields(value, TOOLS_KEYS, what);
+  const allow = value.allow !== undefined ? stringList(value.allow, `${what}.allow`) : undefined;
+  const deny = value.deny !== undefined ? stringList(value.deny, `${what}.deny`) : undefined;
+  return { ...(allow !== undefined ? { allow } : {}), ...(deny !== undefined ? { deny } : {}) };
+}
+
+/**
+ * Resolves run and step tool policies: the most specific explicit allowlist wins, denies union
+ * across layers, and deny wins by subtracting the union from the effective allowlist.
+ */
+export function resolveToolPolicy(run?: ToolPolicy, step?: ToolPolicy): ToolPolicy | undefined {
+  if (run === undefined && step === undefined) return undefined;
+  const deny = [...new Set([...(run?.deny ?? []), ...(step?.deny ?? [])])];
+  const declared = step?.allow ?? run?.allow;
+  const allow =
+    declared === undefined ? undefined : declared.filter((tool) => !deny.includes(tool));
+  return { ...(allow !== undefined ? { allow } : {}), ...(deny.length > 0 ? { deny } : {}) };
+}
+
 function validateStep(value: unknown, index: number): WorkflowStep {
   const what = `Workflow step ${index + 1}`;
   if (!isObjectLike(value)) throw invalid(`${what} must be an object`);
-  for (const key of Object.keys(value)) {
-    if (!STEP_KEYS.has(key)) throw invalid(`${what} has an unsupported field: ${key}`);
-  }
+  rejectUnknownFields(value, STEP_KEYS, what);
   const { id, prompt, profile, dependsOn, outputSchema, settings, resultRefs } = value;
   if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(id))
     throw invalid(`${what} must have a safe identifier`);
@@ -164,31 +203,11 @@ function validateStep(value: unknown, index: number): WorkflowStep {
           "unsupported_capability",
           `Workflow step settings override for ${key} is not supported: ${reason}`,
         );
-      if (key !== "cwd" && key !== "tools")
-        throw invalid(`${what} settings has an unsupported field: ${key}`);
     }
+    rejectUnknownFields(settings, SETTINGS_KEYS, `${what} settings`);
     if (settings.cwd !== undefined && (typeof settings.cwd !== "string" || settings.cwd.length < 1))
       throw invalid(`${what} settings.cwd must be a non-empty string`);
-    let resolvedTools: { allow?: string[]; deny?: string[] } | undefined;
-    if (settings.tools !== undefined) {
-      if (!isObjectLike(settings.tools)) throw invalid(`${what} settings.tools must be an object`);
-      for (const key of Object.keys(settings.tools)) {
-        if (key !== "allow" && key !== "deny")
-          throw invalid(`${what} settings.tools has an unsupported field: ${key}`);
-      }
-      const allow =
-        settings.tools.allow !== undefined
-          ? stringList(settings.tools.allow, `${what} settings.tools.allow`)
-          : undefined;
-      const deny =
-        settings.tools.deny !== undefined
-          ? stringList(settings.tools.deny, `${what} settings.tools.deny`)
-          : undefined;
-      resolvedTools = {
-        ...(allow !== undefined ? { allow } : {}),
-        ...(deny !== undefined ? { deny } : {}),
-      };
-    }
+    const resolvedTools = validateToolPolicy(settings.tools, `${what} settings.tools`);
     resolvedSettings = {
       ...(typeof settings.cwd === "string" ? { cwd: settings.cwd } : {}),
       ...(resolvedTools !== undefined ? { tools: resolvedTools } : {}),
@@ -200,10 +219,7 @@ function validateStep(value: unknown, index: number): WorkflowStep {
     resolvedRefs = [];
     for (const ref of resultRefs) {
       if (!isObjectLike(ref)) throw invalid(`${what} resultRefs entries must be objects`);
-      for (const key of Object.keys(ref)) {
-        if (key !== "stepId" && key !== "key")
-          throw invalid(`${what} resultRefs has an unsupported field: ${key}`);
-      }
+      rejectUnknownFields(ref, RESULT_REF_KEYS, `${what} resultRefs`);
       if (typeof ref.stepId !== "string") throw invalid(`${what} resultRefs entries need a stepId`);
       if (ref.key !== undefined && typeof ref.key !== "string")
         throw invalid(`${what} resultRefs keys must be strings`);
@@ -319,30 +335,15 @@ export function validateDefinition(
   if (value.name !== name) throw invalid("Workflow definition name does not match its file");
   if (value.scope !== scope)
     throw invalid("Workflow definition scope does not match its directory");
-  for (const key of Object.keys(value)) {
-    if (
-      key !== "version" &&
-      key !== "name" &&
-      key !== "scope" &&
-      key !== "inputSchema" &&
-      key !== "source"
-    )
-      throw invalid(`Workflow definition has an unsupported field: ${key}`);
-  }
+  rejectUnknownFields(value, DEFINITION_KEYS, "Workflow definition");
   validateSchemaSubset(value.inputSchema, "Definition inputSchema");
   const source = value.source;
   if (!isObjectLike(source) || source.kind !== "dag")
     throw invalid("Workflow definition source must declare a dag plan");
-  for (const key of Object.keys(source)) {
-    if (key !== "kind" && key !== "plan")
-      throw invalid(`Definition source has an unsupported field: ${key}`);
-  }
+  rejectUnknownFields(source, SOURCE_KEYS, "Definition source");
   const plan = source.plan;
   if (!isObjectLike(plan)) throw invalid("Definition plan must be an object");
-  for (const key of Object.keys(plan)) {
-    if (key !== "version" && key !== "steps")
-      throw invalid(`Definition plan has an unsupported field: ${key}`);
-  }
+  rejectUnknownFields(plan, PLAN_KEYS, "Definition plan");
   if (plan.version !== 1) throw invalid("Definition plan version must be 1");
   const steps = validatePlan(plan.steps, profiles);
   return {
@@ -370,16 +371,15 @@ async function realpathDirectory(target: string, what: string): Promise<string> 
   return real;
 }
 
-/** Resolves a step's effective workspace; a step cwd must stay inside the trusted base directory. */
+/** Resolves a run's effective workspace; an explicit cwd must stay inside the trusted base directory. */
 export async function resolveStepCwd(
-  step: WorkflowStep,
+  cwdRequest: string | undefined,
   base: string,
   profileCwd: string,
 ): Promise<string> {
-  const requested = step.settings?.cwd;
-  if (requested === undefined) return realpathDirectory(profileCwd, "Workflow profile workspace");
-  const candidate = path.resolve(base, requested);
-  const real = await realpathDirectory(candidate, "Workflow step workspace");
+  if (cwdRequest === undefined) return realpathDirectory(profileCwd, "Workflow profile workspace");
+  const candidate = path.resolve(base, cwdRequest);
+  const real = await realpathDirectory(candidate, "Workflow workspace");
   const realBase = await realpath(base);
   const relative = path.relative(realBase, real);
   if (relative !== "" && (relative.startsWith("..") || path.isAbsolute(relative)))

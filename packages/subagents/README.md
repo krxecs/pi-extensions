@@ -112,7 +112,7 @@ Launch example:
 {"version":1,"action":"launch","params":{"scope":"project","source":{"kind":"saved","name":"check","inputs":{"target":"src"}}}}
 ```
 
-Inputs are validated against the definition's `inputSchema` before any child starts. A step may narrow its workspace with `settings.cwd`, which must stay inside the trusted base, and declare `settings.tools` allow/deny lists; deny wins. The resolved allow, deny, workspace, and profile appear in status as effective settings. This is declarative policy for the current Pi RPC release, which has no tool-policy flags, not an OS sandbox.
+Inputs are validated against the definition's `inputSchema` before any child starts. A launch may also carry run settings (`settings`) with `cwd` and `tools` keys. Effective settings resolve from profile defaults, then run settings, then step settings: the most specific explicit allowlist wins and denies union across layers, so deny wins. The resolved allow, deny, workspace, and profile appear in status as effective settings. This is declarative policy, not enforcement: the current Pi RPC release has no tool-policy flags, so declared tools are recorded and shown but not applied to the child process, and tool names are not checked against an inventory. Neither layer is an OS sandbox.
 
 Before dispatch, the journal records the definition identity (name, scope, and a sha256 of the raw file bytes), a snapshot of the validated definition, the validated inputs, and the frozen version-1 plan. A later edit to the definition file cannot change an existing run. Everything is validated and persisted before the first child is dispatched, and the workspace and profile are rechecked immediately before dispatch; a rejected launch starts no child.
 

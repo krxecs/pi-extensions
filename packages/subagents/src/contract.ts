@@ -59,10 +59,23 @@ const savedSource = object({
   name: id,
   inputs: Type.Record(Type.String(), Type.Unknown()),
 });
+// Run settings resolve between profile defaults and step settings; same shape as step settings.
+const runSettings = object({
+  cwd: Type.Optional(Type.String({ minLength: 1 })),
+  tools: Type.Optional(
+    object({
+      allow: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 256 }))),
+      deny: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 256 }))),
+    }),
+  ),
+});
 const workflowAction = <A extends string, P extends TSchema>(action: A, params: P) =>
   object({ version: Type.Literal(1), action: Type.Literal(action), params });
 export const workflowParams = Type.Union([
-  workflowAction("launch", object({ scope: workflowScope, source: savedSource })),
+  workflowAction(
+    "launch",
+    object({ scope: workflowScope, source: savedSource, settings: Type.Optional(runSettings) }),
+  ),
   workflowAction("status", object({ id })),
   workflowAction("results", object({ id })),
   workflowAction("stop", object({ id })),

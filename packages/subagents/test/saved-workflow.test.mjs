@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 async function fixture(delayMs = 0) {
@@ -116,14 +117,6 @@ function definition(overrides = {}) {
   };
 }
 
-async function writeDefinition(directory, value) {
-  const root = path.join(directory, ".pixt", "definitions");
-  await mkdir(root, { recursive: true });
-  const file = path.join(root, `${value.name}.json`);
-  await writeFile(file, JSON.stringify(value));
-  return file;
-}
-
 const journalPath = (directory, id) => path.join(directory, ".pixt", "workflows", `${id}.json`);
 
 async function waitForStatus(h, id) {
@@ -141,7 +134,7 @@ test("a saved single-step DAG completes without model planning and stays frozen 
 }, async () => {
   const f = await fixture();
   try {
-    const file = await writeDefinition(f.directory, definition());
+    const file = await writeSavedDefinition(f.directory, definition());
     const bytes = await readFile(file);
     const h = host({
       cwd: f.directory,
@@ -190,7 +183,7 @@ test("a saved single-step DAG completes without model planning and stays frozen 
     });
 
     // A later edit to the saved definition cannot change the frozen run.
-    await writeDefinition(
+    await writeSavedDefinition(
       f.directory,
       definition({
         source: {
@@ -257,7 +250,7 @@ test("a project definition wins a name collision with the user definition", {
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = f.agentDir;
   try {
-    await writeDefinition(
+    await writeSavedDefinition(
       f.directory,
       definition({
         name: "dup",
@@ -416,6 +409,23 @@ test("invalid launches reject before dispatch with no journal and no child", asy
         "unsupported_capability",
       ],
       [
+        "oversized-inputs",
+        dagDefinition("oversized-inputs", [step("only")]),
+        {
+          version: 1,
+          action: "launch",
+          params: {
+            scope: "project",
+            source: {
+              kind: "saved",
+              name: "oversized-inputs",
+              inputs: { target: "x".repeat(70_000) },
+            },
+          },
+        },
+        "invalid_request",
+      ],
+      [
         "unsafe-name",
         dagDefinition("unsafe-name", [step("only")]),
         {
@@ -436,7 +446,7 @@ test("invalid launches reject before dispatch with no journal and no child", asy
       ],
     ];
     for (const [_name, value, envelope, code] of cases) {
-      await writeDefinition(f.directory, value);
+      await writeSavedDefinition(f.directory, value);
       await expectRejected(h, f, envelope, code);
     }
     expect(f.requests()).toBe(0);
@@ -451,7 +461,7 @@ test("status shows the effective cwd, profile, and deny-wins tools", {
   const f = await fixture();
   try {
     await mkdir(path.join(f.directory, "workspace"));
-    await writeDefinition(
+    await writeSavedDefinition(
       f.directory,
       definition({
         name: "settings",
@@ -488,7 +498,7 @@ test("status shows the effective cwd, profile, and deny-wins tools", {
     const outside = await mkdtemp(path.join(tmpdir(), "escape-"));
     try {
       await symlink(outside, path.join(f.directory, "escape-link"), "dir");
-      await writeDefinition(
+      await writeSavedDefinition(
         f.directory,
         definition({
           name: "escape",
@@ -507,6 +517,71 @@ test("status shows the effective cwd, profile, and deny-wins tools", {
       await rm(outside, { recursive: true, force: true });
     }
     expect(f.requests()).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("run settings resolve below step settings with deny-wins", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await mkdir(path.join(f.directory, "workspace"));
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model"],
+    });
+    // Run-only layer: run settings apply when the step declares none.
+    await writeSavedDefinition(f.directory, definition({ name: "run-only" }));
+    const launched = await h.call({
+      version: 1,
+      action: "launch",
+      params: {
+        scope: "project",
+        source: { kind: "saved", name: "run-only", inputs: { target: "t" } },
+        settings: { cwd: "workspace", tools: { allow: ["read", "bash"], deny: ["bash"] } },
+      },
+    });
+    expect(launched.details.ok).toBe(true);
+    const status = await waitForStatus(h, launched.details.result.id);
+    expect(status.details.result.state).toBe("completed");
+    expect(status.details.result.effectiveSettings).toMatchObject({
+      cwd: path.join(await realpath(f.directory), "workspace"),
+      tools: { allow: ["read"], deny: ["bash"] },
+    });
+
+    // Cross-layer: the step allowlist wins and denies union across layers.
+    await writeSavedDefinition(
+      f.directory,
+      definition({
+        name: "layered",
+        source: {
+          kind: "dag",
+          plan: {
+            version: 1,
+            steps: [step("only", { settings: { tools: { allow: ["write"] } } })],
+          },
+        },
+      }),
+    );
+    const layered = await h.call({
+      version: 1,
+      action: "launch",
+      params: {
+        scope: "project",
+        source: { kind: "saved", name: "layered", inputs: { target: "t" } },
+        settings: { tools: { allow: ["read", "bash"], deny: ["bash"] } },
+      },
+    });
+    expect(layered.details.ok).toBe(true);
+    const layeredStatus = await waitForStatus(h, layered.details.result.id);
+    expect(layeredStatus.details.result.effectiveSettings.tools).toEqual({
+      allow: ["write"],
+      deny: ["bash"],
+    });
+    expect(f.requests()).toBe(2);
   } finally {
     await f.close();
   }

@@ -17,11 +17,15 @@ import type { WorkflowRequest } from "./contract.js";
 import {
   DEFINITION_NAME,
   definitionSha256,
+  MAX_INPUT_BYTES,
   readDefinitionFile,
   resolveStepCwd,
+  resolveToolPolicy,
   type SavedDefinition,
+  type ToolPolicy,
   validateDefinition,
   validateInputs,
+  validateToolPolicy,
   type WorkflowScope,
   type WorkflowStep,
 } from "./definitions.js";
@@ -80,7 +84,7 @@ type WorkflowJournal = {
     allowConfirm: boolean;
     timeoutMs: number;
     abortGraceMs: number;
-    tools?: { allow?: string[]; deny?: string[] };
+    tools?: ToolPolicy;
   };
   attempt: {
     id: string;
@@ -236,7 +240,7 @@ async function storage(
   ctx: ExtensionContext,
   scope: Scope,
   create = false,
-  components: readonly string[] = ["workflows"],
+  subdirs: readonly string[] = ["workflows"],
 ): Promise<Location> {
   if (scope === "project" && !ctx.isProjectTrusted?.())
     throw new RunFailure("unauthorized", "Project workflow storage requires a trusted project");
@@ -249,7 +253,7 @@ async function storage(
       throw error;
     });
   }
-  for (const component of scope === "project" ? [".pixt", ...components] : components) {
+  for (const component of scope === "project" ? [".pixt", ...subdirs] : subdirs) {
     const parent = root;
     root = path.join(root, component);
     if (create) {
@@ -411,7 +415,7 @@ export class WorkflowService {
   }
 
   private async launch(request: Launch, ctx: ExtensionContext, sessionId: string) {
-    const { scope, source } = structuredClone(request);
+    const { scope, source, settings: runSettings } = structuredClone(request);
     if (!DEFINITION_NAME.test(source.name))
       throw new RunFailure("invalid_request", "Invalid workflow definition name");
     // Name lookup prefers the project's own definition and falls back to user storage for
@@ -439,6 +443,8 @@ export class WorkflowService {
       break;
     }
     if (!found) throw new RunFailure("invalid_request", "Unknown workflow definition");
+    if (JSON.stringify(source.inputs).length > MAX_INPUT_BYTES)
+      throw new RunFailure("invalid_request", "Workflow inputs exceed the size limit");
     validateInputs(source.inputs, found.definition.inputSchema);
     const steps = found.definition.source.plan.steps;
     if (steps.length > 1)
@@ -458,24 +464,14 @@ export class WorkflowService {
     const location = await storage(ctx, scope, true);
     const base = scope === "project" ? location.originCwd : await realpath(ctx.cwd);
     const profileBase = await realpath(configured.cwd);
-    const declaredTools = step.settings?.tools;
-    // Deny wins: an explicitly denied tool is removed from the effective allowlist even when
-    // another layer allows it. This is declarative policy, not an OS sandbox.
-    const effectiveTools =
-      declaredTools === undefined
-        ? undefined
-        : {
-            ...(declaredTools.allow !== undefined
-              ? {
-                  allow: declaredTools.allow.filter(
-                    (tool) => !(declaredTools.deny ?? []).includes(tool),
-                  ),
-                }
-              : {}),
-            ...(declaredTools.deny !== undefined ? { deny: declaredTools.deny } : {}),
-          };
+    const runTools = validateToolPolicy(runSettings?.tools, "Workflow run settings.tools");
+    // Deny wins: denies union across the run and step layers, the most specific explicit
+    // allowlist wins, and the effective allowlist subtracts the deny union. This is
+    // declarative policy, not an OS sandbox.
+    const effectiveTools = resolveToolPolicy(runTools, step.settings?.tools);
+    const cwdRequest = step.settings?.cwd ?? runSettings?.cwd;
     profile.cliPath = path.resolve(profileBase, profile.cliPath ?? defaultCliPath);
-    profile.cwd = await resolveStepCwd(step, base, profileBase);
+    profile.cwd = await resolveStepCwd(cwdRequest, base, profileBase);
     const id = randomUUID();
     const lease = await acquire(location.root, id);
     const stamp = now();
@@ -525,8 +521,8 @@ export class WorkflowService {
       if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
       // Final policy fence: revalidate the workspace immediately before dispatch so a
       // workspace swapped in after validation cannot receive the child.
-      const dispatchWorkspace = await resolveStepCwd(step, base, profileBase);
-      if (dispatchWorkspace !== profile.cwd) {
+      const dispatchWorkspace = await resolveStepCwd(cwdRequest, base, profileBase);
+      if (dispatchWorkspace !== profile.cwd || !Object.hasOwn(this.profiles, step.profile)) {
         journal.state = "failed";
         journal.attempt.state = "failed_observed";
         journal.attempt.observation = {
