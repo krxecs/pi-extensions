@@ -15,6 +15,7 @@ import {
 } from "./contract.js";
 import { claimRequestBus, subscribeRequests } from "./event-api.js";
 import { publishFacade } from "./facade.js";
+import type { PlannerConfig } from "./planner.js";
 import {
   type ChildRecord,
   type Config,
@@ -152,11 +153,36 @@ export function createSubagentsExtension(config: Config) {
     throw new Error("Invalid abort grace");
   if (!Number.isSafeInteger(directRecordTtlMs) || directRecordTtlMs < 1)
     throw new Error("Invalid direct record retention TTL");
+  const plannerDeadlineMs = config.plannerDeadlineMs ?? 30_000;
+  if (
+    !Number.isSafeInteger(plannerDeadlineMs) ||
+    plannerDeadlineMs < 1 ||
+    plannerDeadlineMs > MAX_TIMEOUT_MS
+  )
+    throw new Error("Invalid planner deadline");
+  // The planner is trusted host configuration like every other profile; without it, instruction
+  // launches are refused rather than silently planned by an arbitrary profile.
+  let planner: PlannerConfig | undefined;
+  if (config.plannerProfile !== undefined) {
+    const plannerProfile = config.profiles[config.plannerProfile];
+    if (!plannerProfile) throw new Error("Invalid planner profile");
+    if (
+      (plannerProfile.args ?? []).some(
+        (arg) => arg === "--tools" || arg === "-t" || arg.startsWith("--tools="),
+      )
+    )
+      throw new Error("Planner profile must not re-enable tools");
+    planner = {
+      name: config.plannerProfile,
+      profile: plannerProfile,
+      deadlineMs: plannerDeadlineMs,
+    };
+  }
   return (pi: ExtensionAPI): void => {
     const releaseBus = claimRequestBus(pi.events);
     if (!releaseBus) return;
     const service = new RunService(pi, config);
-    const workflows = new WorkflowService(config.profiles, abortGraceMs);
+    const workflows = new WorkflowService(config.profiles, abortGraceMs, planner);
     let active: { id: string; ctx: ExtensionContext } | undefined;
     let unloaded = false;
     const session = (ctx: ExtensionContext) => {
@@ -184,7 +210,11 @@ export function createSubagentsExtension(config: Config) {
       }
       throw new RunFailure("invalid_state", "No current parent session context");
     };
-    async function workflow(input: unknown, ctx: ExtensionContext): Promise<WorkflowReply> {
+    async function workflow(
+      input: unknown,
+      ctx: ExtensionContext,
+      signal?: AbortSignal,
+    ): Promise<WorkflowReply> {
       const action =
         input && typeof input === "object" && "action" in input && typeof input.action === "string"
           ? input.action.slice(0, 256)
@@ -203,7 +233,7 @@ export function createSubagentsExtension(config: Config) {
         if (action && !workflowActions.has(action))
           throw new RunFailure("unsupported_method", "Unsupported workflow action");
         const request = checked(workflowParams, input);
-        return await workflows.action(request, ctx, session(ctx));
+        return await workflows.action(request, ctx, session(ctx), signal);
       } catch (cause) {
         return { version: 1, action, ok: false, error: runError(cause) };
       }
@@ -228,10 +258,10 @@ export function createSubagentsExtension(config: Config) {
       name: "workflow",
       label: "Workflow",
       description:
-        "Launch, inspect, retrieve results from, or stop a version-1 workflow from a saved definition.",
+        "Launch, inspect, retrieve results from, or stop a version-1 workflow from a saved definition or one-off instructions.",
       parameters: workflowParams,
-      async execute(_id, input, _signal, _onUpdate, ctx) {
-        const response = await workflow(input, ctx);
+      async execute(_id, input, signal, _onUpdate, ctx) {
+        const response = await workflow(input, ctx, signal);
         return reply(response, !response.ok);
       },
     });

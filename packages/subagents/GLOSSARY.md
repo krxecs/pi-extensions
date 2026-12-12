@@ -17,9 +17,10 @@ Terms used across issues, tests, and docs for `@pixt/subagents`. Conventions liv
 | Ephemeral RPC session | The child session an RPC child runs in; it is never reattached, so resume is refused. |
 | Restoration eligibility | Whether a persisted record is restored as interrupted/uncertain after an extension restart. |
 | Native outcome | The Pi-native settlement (`completed`, `failed`, `stopped`) plus `observed`/`uncertain` evidence, distinct from reference status/payload semantics. |
-| Saved definition | A version-1 `{version,name,scope,inputSchema,source}` file stored under `.pixt/definitions` (project) or `definitions` (agent dir); launches reference one by name. |
+| Saved definition | A version-1 `{version,name,scope,inputSchema,source}` file stored under `.pixt/definitions` (project) or `definitions` (agent dir); launches reference one by name. Its source is either a `dag` plan or `instructions` text. |
 | Definition identity | The journal's record of which definition produced a run: name, scope, and sha256 of the raw definition bytes. |
 | Frozen plan | The definition's validated steps plus the launch inputs and input schema, persisted in the journal before dispatch; later definition edits cannot change it. |
+| Planner | The trusted host-configured profile that turns instruction sources into a bounded plan before any dispatch; it runs toolless, and any failure is a typed `planner_failed` pre-dispatch failure. |
 | Run settings | Optional launch-time `cwd`/`tools` overrides, resolved between profile defaults and step settings. |
 | Effective settings | The resolved profile, workspace, deadlines, and tool policy of a run, shown in status; frozen at launch, and never an OS sandbox. |
 | Deny-wins | Tool-policy resolution where a denied tool is removed from the effective allowlist even when another layer allows it; denies union across layers. |

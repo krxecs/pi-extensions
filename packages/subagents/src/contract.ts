@@ -52,13 +52,21 @@ export const facadeSpawnRejects = [
   "bypassQueue",
 ] as const;
 const workflowScope = Type.Union([Type.Literal("project"), Type.Literal("user")]);
-// Launches name a saved definition; plans live in the definition store and are validated
-// before any lease or dispatch. One-off planning arrives with the planner slice.
+// Launches select exactly one source: a saved definition or one-off instructions. Saved
+// definitions are validated from the definition store before any lease or dispatch;
+// instruction sources go through the bounded planner first.
 const savedSource = object({
   kind: Type.Literal("saved"),
   name: id,
   inputs: Type.Record(Type.String(), Type.Unknown()),
 });
+// One-off launches declare no input schema; inputs are accepted as a bounded JSON object.
+const oneOffSource = object({
+  kind: Type.Literal("oneOff"),
+  instructions: text,
+  inputs: Type.Record(Type.String(), Type.Unknown()),
+});
+const launchSource = Type.Union([savedSource, oneOffSource]);
 // Run settings resolve between profile defaults and step settings; same shape as step settings.
 const runSettings = object({
   cwd: Type.Optional(Type.String({ minLength: 1 })),
@@ -74,7 +82,7 @@ const workflowAction = <A extends string, P extends TSchema>(action: A, params: 
 export const workflowParams = Type.Union([
   workflowAction(
     "launch",
-    object({ scope: workflowScope, source: savedSource, settings: Type.Optional(runSettings) }),
+    object({ scope: workflowScope, source: launchSource, settings: Type.Optional(runSettings) }),
   ),
   workflowAction("status", object({ id })),
   workflowAction("results", object({ id })),
@@ -261,7 +269,11 @@ export function validateSpawn(value: unknown) {
 
 export function runError(cause: unknown): RunError {
   return cause instanceof RunFailure
-    ? { code: cause.code, message: cause.message }
+    ? {
+        code: cause.code,
+        message: cause.message,
+        ...(cause.details === undefined ? {} : { details: structuredClone(cause.details) }),
+      }
     : { code: "internal_error", message: "Direct subagent operation failed" };
 }
 
