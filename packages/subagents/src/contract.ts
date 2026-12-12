@@ -68,12 +68,10 @@ const workflowAction = <A extends string, P extends TSchema>(action: A, params: 
 export const workflowParams = Type.Union([
   workflowAction("launch", object({ scope: workflowPlan.properties.scope, plan: workflowPlan })),
   workflowAction("status", object({ id })),
-  workflowAction(
-    "results",
-    object({ id, limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) }),
-  ),
+  workflowAction("results", object({ id })),
   workflowAction("stop", object({ id })),
 ]);
+export type WorkflowRequest = Static<typeof workflowParams>;
 export const emptyParams = object({});
 export const methodParams = {
   ping: emptyParams,
