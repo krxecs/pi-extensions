@@ -8,8 +8,9 @@ import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 
 const [mode, cwd, sessionDir, agentDir, sessionFile, runId] = process.argv.slice(2);
 const workflowSpawn = mode.startsWith("workflow-spawn");
+const workflowContinue = mode === "workflow-continue";
 const workflowRoot = path.join(cwd, ".pixt", "workflows");
-if (mode === "workflow-spawn-intent") {
+if (mode === "workflow-spawn-intent" || workflowContinue) {
   const spawn = childProcess.spawn;
   childProcess.spawn = (command, args, options) => {
     if (args?.includes("rpc")) {
@@ -43,7 +44,11 @@ const handlers = new Map();
 const events = new Map();
 const emitted = [];
 const manager =
-  mode === "spawn" || mode === "isolate" || workflowSpawn || mode === "workflow-inspect"
+  mode === "spawn" ||
+  mode === "isolate" ||
+  workflowSpawn ||
+  workflowContinue ||
+  mode === "workflow-inspect"
     ? SessionManager.create(cwd, sessionDir)
     : SessionManager.open(sessionFile);
 manager.appendMessage({
@@ -97,6 +102,20 @@ if (workflowSpawn) {
   console.log(
     JSON.stringify({ id: result.details.result.id, sessionFile: manager.getSessionFile() }),
   );
+  setInterval(() => {}, 60_000);
+} else if (workflowContinue) {
+  // Continue an existing run; the spawn interception parks the controller at the
+  // dispatch boundary so the parent can SIGKILL mid-dispatch.
+  const result = await tools
+    .get("workflow")
+    .execute(
+      "workflow-continue",
+      { version: 1, action: "continue", params: { id: runId } },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+  console.log(JSON.stringify({ details: result.details, sessionFile: manager.getSessionFile() }));
   setInterval(() => {}, 60_000);
 } else if (mode === "workflow-inspect") {
   const result = await tools

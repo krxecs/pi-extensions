@@ -23,6 +23,7 @@ export const RUN_ERROR_CODES = [
   "startup_failed",
   "transport_lost",
   "lease_conflict",
+  "human_decision_required",
   "result_invalid",
   "result_unavailable",
   "planner_failed",

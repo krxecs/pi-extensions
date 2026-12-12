@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,6 +12,14 @@ import { removeDirectory } from "./cleanup.mjs";
 import { expectPiDifferential } from "./differential.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+
+// Mirrors the launch resolution: the harness profile configures no explicit CLI, so a launch
+// freezes the default RPC entry CLI. Seeded journals carry the same resolved absolute path,
+// because takeover dispatches with the frozen value verbatim.
+const defaultCliPath = path.join(
+  path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"))),
+  "cli.js",
+);
 
 async function fixture(delayMs = 0) {
   const directory = await mkdtemp(path.join(tmpdir(), "background-"));
@@ -334,6 +342,208 @@ test("a Pi host crash after workflow dispatch restores uncertainty without retry
   }
 });
 
+test("a crash during continue dispatch leaves uncertain work that only a human decision can resume", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture(5000);
+  const workspace = path.join(f.directory, "workflow-continue-project");
+  const sessionDir = path.join(f.directory, "workflow-continue-sessions");
+  await mkdir(workspace);
+  const root = await realpath(workspace);
+  const id = "f5a06b1c-3e5d-4f2a-af0d-0c9d8e7f6a5b";
+  // Seed an interrupted run whose single step was never dispatched.
+  const workflowsDir = path.join(root, ".pixt", "workflows");
+  await mkdir(workflowsDir, { recursive: true });
+  await writeFile(
+    path.join(workflowsDir, `${id}.json`),
+    JSON.stringify({
+      version: 1,
+      id,
+      scope: "project",
+      origin: { sessionId: "old-session", cwd: root },
+      state: "interrupted",
+      plan: {
+        version: 1,
+        scope: "project",
+        inputs: {},
+        inputSchema: { type: "object", properties: {} },
+        steps: [{ id: "only", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] }],
+      },
+      attempts: [
+        {
+          id: "attempt-only",
+          stepId: "only",
+          state: "pending",
+          generation: 1,
+          effectiveSettings: {
+            profile: "coding",
+            cwd: root,
+            cliPath: defaultCliPath,
+            customArguments: true,
+            environment: "configured",
+            allowConfirm: false,
+            timeoutMs: 600_000,
+            abortGraceMs: 300,
+          },
+        },
+      ],
+      createdAt: "2026-12-12T00:00:00.000Z",
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    }),
+  );
+  const parentProcess = startProcessHost(
+    "workflow-continue",
+    workspace,
+    sessionDir,
+    f.agentDir,
+    "-",
+    id,
+    true,
+  );
+  // The host parks at the dispatch boundary; never await its first line.
+  parentProcess.firstLine.catch(() => {});
+  try {
+    const intentPath = path.join(workspace, "intent-ready");
+    let journaled = false;
+    for (let i = 0; i < 500 && !journaled; i++) {
+      try {
+        await readFile(intentPath, "utf8");
+        journaled = true;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    expect(journaled).toBe(true);
+    const beforeCrash = JSON.parse(await readFile(path.join(workflowsDir, `${id}.json`), "utf8"));
+    expect(beforeCrash.state).toBe("active");
+    expect(beforeCrash.attempts[0]).toMatchObject({ id: "attempt-only", state: "running" });
+    expect(beforeCrash.attempts[0].intentAt).toBeTruthy();
+    const exited = once(parentProcess.child, "exit");
+    process.kill(-parentProcess.child.pid, "SIGKILL");
+    await exited;
+    // The provider never saw the request: the crash landed inside the dispatch boundary.
+    expect(f.requests()).toBe(0);
+    // A fresh controller recovers the crash window; the stranded attempt is uncertain and
+    // continue only offers human recovery controls instead of silently redispatching.
+    const h = host({
+      cwd: workspace,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args,
+    });
+    await h.start("recovered-controller");
+    const recovered = await h.call("workflow", { version: 1, action: "status", params: { id } });
+    expect(recovered.details.result.state).toBe("interrupted");
+    expect(recovered.details.result.steps[0].state).toBe("uncertain");
+    expect(recovered.details.result.steps[0].attemptId).toBe("attempt-only");
+    const continued = await h.call("workflow", { version: 1, action: "continue", params: { id } });
+    expect(continued.details).toMatchObject({
+      version: 1,
+      action: "continue",
+      ok: false,
+      error: { code: "human_decision_required" },
+    });
+    expect(f.requests()).toBe(0);
+    // A human attests the stranded attempt with the result verified out-of-band; the
+    // recovered run then completes from the attested output without any further dispatch.
+    const attested = await h.command(
+      "workflow",
+      JSON.stringify({
+        version: 1,
+        action: "recover",
+        params: {
+          id,
+          stepId: "only",
+          attemptId: "attempt-only",
+          decision: "attest",
+          actor: "alice",
+          evidence: "verified the provider transcript by hand",
+          result: "BACKGROUND_OK",
+        },
+      }),
+    );
+    expect(attested).toMatchObject({ version: 1, action: "recover", ok: true });
+    const resumed = await h.call("workflow", { version: 1, action: "continue", params: { id } });
+    expect(resumed.details.ok).toBe(true);
+    const final = await h.call("workflow", { version: 1, action: "status", params: { id } });
+    expect(final.details.result.state).toBe("completed");
+    expect(final.details.result.steps[0]).toMatchObject({ state: "succeeded_attested" });
+    // Cross-session recovery: the attested run completed without dispatching again.
+    expect(f.requests()).toBe(0);
+  } finally {
+    if (parentProcess.child.exitCode === null && parentProcess.child.signalCode === null) {
+      const exited = once(parentProcess.child, "exit");
+      process.kill(-parentProcess.child.pid, "SIGKILL");
+      await exited;
+    }
+    await f.close();
+  }
+});
+
+test("a crash after the observation is produced but before its durable write strands the attempt", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  const workspace = path.join(f.directory, "workflow-observation-project");
+  const sessionDir = path.join(f.directory, "workflow-observation-sessions");
+  await mkdir(workspace);
+  const parentProcess = startProcessHost(
+    "workflow-spawn-observation",
+    workspace,
+    sessionDir,
+    f.agentDir,
+    "-",
+    "-",
+    true,
+  );
+  try {
+    const started = await parentProcess.firstLine;
+    // The child really ran and produced the result; the journal write for the observed
+    // outcome blocks at the rename boundary, and the host is killed there.
+    const observationPath = path.join(workspace, "observation-ready");
+    let observed = false;
+    for (let i = 0; i < 500 && !observed; i++) {
+      try {
+        await readFile(observationPath, "utf8");
+        observed = true;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    expect(observed).toBe(true);
+    expect(f.requests()).toBe(1);
+    const journalPath = path.join(workspace, ".pixt", "workflows", `${started.id}.json`);
+    const beforeCrash = JSON.parse(await readFile(journalPath, "utf8"));
+    expect(beforeCrash.attempts[0]).toMatchObject({ state: "running" });
+    expect(beforeCrash.attempts[0].intentAt).toBeTruthy();
+    expect(beforeCrash.attempts[0].observation).toBeUndefined();
+    const exited = once(parentProcess.child, "exit");
+    process.kill(-parentProcess.child.pid, "SIGKILL");
+    await exited;
+    // Recovery strands the dispatched attempt: the result existed out-of-band but was
+    // never durably observed, so it stays uncertain and is never retried. This is the
+    // observation-boundary window, distinct from the dispatch-boundary crash above
+    // where the provider never saw the request at all.
+    const recovered = await runProcessHost(
+      "workflow-inspect",
+      workspace,
+      sessionDir,
+      f.agentDir,
+      started.sessionFile,
+      started.id,
+    );
+    expect(recovered.status.state).toBe("interrupted");
+    expect(recovered.status.steps[0].state).toBe("uncertain");
+    expect(f.requests()).toBe(1);
+  } finally {
+    if (parentProcess.child.exitCode === null && parentProcess.child.signalCode === null) {
+      const exited = once(parentProcess.child, "exit");
+      process.kill(-parentProcess.child.pid, "SIGKILL");
+      await exited;
+    }
+    await f.close();
+  }
+});
+
 test("workflow stop journals one cancellation request and does not retry a dispatched step", {
   timeout: 15000,
 }, async () => {
@@ -447,7 +657,8 @@ test("workflow command and tool reject the same malformed actions and untrusted 
     const h = host({ cwd: f.directory }, {}, [], false);
     for (const [input, code] of [
       [{ ...launchWorkflow, version: 2 }, "unsupported_version"],
-      [{ ...launchWorkflow, action: "continue" }, "unsupported_method"],
+      // continue is a supported action now, but launch params do not match its envelope.
+      [{ ...launchWorkflow, action: "continue" }, "invalid_request"],
       [
         { ...launchWorkflow, params: { ...launchWorkflow.params, cwd: f.directory } },
         "invalid_request",

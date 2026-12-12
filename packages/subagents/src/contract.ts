@@ -87,8 +87,32 @@ export const workflowParams = Type.Union([
   workflowAction("status", object({ id })),
   workflowAction("results", object({ id })),
   workflowAction("stop", object({ id })),
+  workflowAction("continue", object({ id })),
 ]);
 export type WorkflowRequest = Static<typeof workflowParams>;
+// Human-only recovery decision for an uncertain attempt. The model-facing tool schema
+// deliberately excludes recover: models cannot attest results or authorize retries.
+export const workflowCommandParams = Type.Union([
+  workflowParams,
+  workflowAction(
+    "recover",
+    object({
+      id,
+      stepId: Type.String({ minLength: 1, maxLength: 256 }),
+      attemptId: Type.String({ minLength: 1, maxLength: 256 }),
+      decision: Type.Union([
+        Type.Literal("abandon"),
+        Type.Literal("attest"),
+        Type.Literal("retry"),
+      ]),
+      actor: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+      evidence: Type.Optional(Type.String({ minLength: 1, maxLength: 65536 })),
+      result: Type.Optional(Type.String()),
+      acknowledgeDuplicateEffects: Type.Optional(Type.Boolean()),
+    }),
+  ),
+]);
+export type WorkflowCommand = Static<typeof workflowCommandParams>;
 export const emptyParams = object({});
 export const methodParams = {
   ping: emptyParams,

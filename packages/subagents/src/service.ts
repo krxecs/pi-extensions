@@ -101,6 +101,8 @@ export type Config = {
   parallelSteps?: number;
   /** Concurrent workflow runs; defaults to 2, at most 64. */
   activeRuns?: number;
+  /** Durable workflow journal quota in bytes; defaults to the contract's 100 MiB boundary. */
+  journalQuotaBytes?: number;
 };
 export class RunFailure extends Error {
   constructor(
