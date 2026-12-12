@@ -1,3 +1,33 @@
+// Cross-process test host: runs one subagents action in a real Pi host, with optional
+// interception around durable boundaries for fault-injection tests (background.test.mjs).
+//
+// Usage: node session-host.mjs <mode> <cwd> <sessionDir> <agentDir> <sessionFile> <runId>
+// agentDir becomes PI_CODING_AGENT_DIR for the child profile. runId identifies the run
+// for inspect/continue/read modes. sessionFile is opened by SessionManager only in
+// restore mode; every other mode creates a fresh session and ignores it.
+//
+// Modes:
+//   spawn                       launch a background subagent, wait until its child record
+//                               is running, print {id, status, sessionId, sessionFile}
+//   isolate                     read runId via get_subagent_result, print
+//                               {sessionId, details, resume, referenceEvents}
+//   restore                     isolate, plus send a multiagent resume request and report
+//                               the reply
+//   workflow-spawn              launch the "crash-window" saved definition, print
+//                               {id, sessionFile}, stay alive
+//   workflow-spawn-intent       workflow-spawn plus child-process interception: blocks at
+//                               the dispatch boundary after writing <cwd>/intent-ready
+//   workflow-spawn-observation  workflow-spawn plus fs.rename interception: blocks before
+//                               an observed result is durably journaled, after writing
+//                               <cwd>/observation-ready
+//   workflow-continue           continue runId with spawn intercepted like intent mode; in
+//                               the crash flow it never prints (the parent polls instead)
+//   workflow-inspect            run status+stop for runId, print {status, stop}
+//
+// Crash protocol: the parent spawns this detached, polls the signal file (intent-ready
+// carries the journal filename; observation-ready carries the observation JSON), then
+// SIGKILLs the detached process group. Blocked modes never print, so the parent must not
+// await their first stdout line.
 import childProcess from "node:child_process";
 import { readdirSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
