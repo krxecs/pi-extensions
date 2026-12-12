@@ -26,3 +26,7 @@ Use the five default triage labels. See `docs/agents/triage-labels.md`.
 ### Domain docs
 
 Use a multi-context layout with a root glossary map and package glossaries. See `docs/agents/domain.md`.
+
+### Workflow spec
+
+The Workflow v1 acceptance contract lives at `packages/subagents/docs/workflow-v1.md`. Read it before touching workflow planning, launch, journaling, limits, or action envelopes.
