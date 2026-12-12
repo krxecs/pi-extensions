@@ -6,10 +6,10 @@ import {
   type Method,
   type MethodResults,
   methodParams,
-  parseJson,
   type Reply,
   requestEnvelope,
   runError,
+  validateJsonPayload,
   validateSpawn,
 } from "./contract.js";
 import { type Config, RunFailure, type RunService } from "./service.js";
@@ -104,7 +104,7 @@ export function subscribeRequests(
     if (ids.has(requestId)) return;
     ids.add(requestId);
     try {
-      const envelope = parseJson(requestEnvelope, input);
+      const envelope = validateJsonPayload(requestEnvelope, input);
       if (envelope.version !== 1)
         throw new RunFailure("unsupported_version", "Unsupported contract version");
       if (!Object.hasOwn(methodParams, method))

@@ -1,11 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   methodParams,
-  parseJson,
   resultToolParams,
   runError,
   spawnToolParams,
   steerToolParams,
+  validateJsonPayload,
   validateToolResult,
   validateToolSpawn,
   validateToolSteer,
@@ -117,7 +117,9 @@ function registerTools(
     description: "Request cancellation of a child.",
     parameters: methodParams.abort,
     execute(_id, input, _signal, _onUpdate, ctx) {
-      return toolResult(() => service.abort(session(ctx), parseJson(methodParams.abort, input).id));
+      return toolResult(() =>
+        service.abort(session(ctx), validateJsonPayload(methodParams.abort, input).id),
+      );
     },
   });
 }

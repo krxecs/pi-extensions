@@ -53,6 +53,11 @@ export type Progress = {
   text?: string;
   raw: RawPiRpc;
 };
+const toolPhases = {
+  tool_execution_start: "tool_start",
+  tool_execution_update: "tool_update",
+  tool_execution_end: "tool_end",
+} as const;
 export type Profile = {
   cwd: string;
   args?: readonly string[];
@@ -285,20 +290,11 @@ export async function runChild(
       const delta = record.assistantMessageEvent;
       if (object(delta) && delta.type === "text_delta" && typeof delta.delta === "string")
         progress("assistant_delta", { type: "message_update" }, delta.delta);
-    } else if (
-      record.type === "tool_execution_start" ||
-      record.type === "tool_execution_update" ||
-      record.type === "tool_execution_end"
-    ) {
-      const phase =
-        record.type === "tool_execution_start"
-          ? "tool_start"
-          : record.type === "tool_execution_update"
-            ? "tool_update"
-            : "tool_end";
+    } else if (Object.hasOwn(toolPhases, record.type)) {
+      const type = record.type as keyof typeof toolPhases;
       progress(
-        phase,
-        { type: record.type },
+        toolPhases[type],
+        { type },
         typeof record.toolName === "string" ? record.toolName : undefined,
       );
     } else if (record.type === "message_end") {

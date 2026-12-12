@@ -8,6 +8,7 @@ import {
   validateJSON,
   validateSpawn,
 } from "./contract.js";
+import { isObjectLike } from "./object.js";
 import { type ChildRecord, RunFailure, type RunService } from "./service.js";
 
 export type SpawnOptions = {
@@ -43,9 +44,8 @@ const globals = globalThis as Record<symbol, unknown>;
 // Shape-check untrusted options payloads before key screening; every facade
 // method rejects forbidden keys before spending the JSON budget on them.
 const checkedOptions = (options: unknown, message: string): Record<string, unknown> => {
-  if (!options || typeof options !== "object" || Array.isArray(options))
-    throw new RunFailure("invalid_request", message);
-  return options as Record<string, unknown>;
+  if (!isObjectLike(options)) throw new RunFailure("invalid_request", message);
+  return options;
 };
 const registry = () =>
   Object.getOwnPropertyDescriptor(globals, ownSlot)?.value as Set<SubagentsService> | undefined;

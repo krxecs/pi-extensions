@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isObjectLike } from "./object.js";
 import {
   type ChildControl,
   type Outcome,
@@ -110,25 +111,23 @@ type SessionStore = {
   getEntries(): Array<{ type?: string; customType?: string; data?: unknown }>;
   appendCustomEntry(customType: string, data?: unknown): string;
 };
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === "object" && !Array.isArray(value);
 // Validate the nested outcome at the restore boundary: a malformed terminal
 // result must not reach public records or replies. The error code is checked
 // against RUN_ERROR_CODES — the same list that defines RunErrorCode — so a
 // stored code outside the closed set fails explicitly instead of narrowing
 // into a variant the type says cannot exist.
 const isOutcome = (value: unknown): value is Outcome => {
-  if (!isPlainObject(value)) return false;
+  if (!isObjectLike(value)) return false;
   if (value.kind !== "observed" && value.kind !== "uncertain") return false;
   if (value.result !== undefined && typeof value.result !== "string") return false;
   if (value.error === undefined) return true;
   const error = value.error;
   return (
-    isPlainObject(error) &&
+    isObjectLike(error) &&
     typeof error.code === "string" &&
     (RUN_ERROR_CODES as readonly string[]).includes(error.code) &&
     typeof error.message === "string" &&
-    (error.details === undefined || isPlainObject(error.details))
+    (error.details === undefined || isObjectLike(error.details))
   );
 };
 // Structural-only guard used to select the latest entry per id. The nested
@@ -297,7 +296,11 @@ export class RunService {
       transport: "pi-rpc" as const,
       sequence: ++sequence,
     });
-    const update = (phase: RunUpdate["phase"], text?: string, raw?: RawPiRpc) => {
+    const update = ({
+      phase,
+      text,
+      raw,
+    }: Progress | { phase: "starting"; text?: string; raw?: RawPiRpc }) => {
       this.pi.events.emit("multiagent:v1:run:update", {
         ...nextEventBase(),
         phase,
@@ -320,13 +323,13 @@ export class RunService {
         if (record.status === "starting") record.status = "running";
         record.updatedAt = new Date().toISOString();
         this.persist(sessionId, record);
-        update("starting");
+        update({ phase: "starting" });
         record.outcome = await runChild(
           profile,
           prompt,
           this.config.timeoutMs ?? 600_000,
           controller.signal,
-          ({ phase, text, raw }) => update(phase, text, raw),
+          update,
           (control) => {
             run.control = control;
           },

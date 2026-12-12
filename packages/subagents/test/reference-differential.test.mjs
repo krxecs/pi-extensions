@@ -1,8 +1,8 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
-import { toolSchemaShape } from "./differential.mjs";
+import { differentialFixture as fixture, toolSchemaShape } from "./differential.mjs";
 
 const referenceEntry = new URL(import.meta.resolve("@gotgenes/pi-subagents"));
 const { SubagentEventsObserver } = await import(
@@ -24,9 +24,6 @@ const { ConcurrencyLimiter } = await import(
 );
 const { createChildLifecyclePublisher } = await import(
   new URL("../lifecycle/child-lifecycle.ts", referenceEntry)
-);
-const fixture = JSON.parse(
-  await readFile(new URL("./fixtures/reference-25.0.5-events.json", import.meta.url), "utf8"),
 );
 
 const makeRecord = (overrides = {}) => ({

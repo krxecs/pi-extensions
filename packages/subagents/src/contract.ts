@@ -21,8 +21,9 @@ export const MAX_RESULT_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 const id = Type.String({ minLength: 1, maxLength: ID_MAX_LENGTH });
 const text = Type.String({ minLength: 1, maxLength: MAX_TEXT_LENGTH });
 const timeout = Type.Integer({ minimum: 0, maximum: MAX_TIMEOUT_MS });
+const description = Type.String({ maxLength: 1024 });
 const spawnOptions = {
-  description: Type.Optional(Type.String({ maxLength: 1024 })),
+  description: Type.Optional(description),
   foreground: Type.Optional(Type.Boolean()),
 };
 const overrides = {
@@ -87,7 +88,7 @@ export const spawnToolParams = Type.Union([
   object({
     subagent_type: id,
     prompt: text,
-    description: Type.String({ maxLength: 1024 }),
+    description,
     run_in_background: Type.Optional(Type.Boolean()),
   }),
 ]);
@@ -174,7 +175,7 @@ export function checked<S extends TSchema>(schema: S, value: unknown): Static<S>
   return value;
 }
 
-export function parseJson<S extends TSchema>(schema: S, value: unknown): Static<S> {
+export function validateJsonPayload<S extends TSchema>(schema: S, value: unknown): Static<S> {
   validateJSON(value);
   return checked(schema, value);
 }
@@ -184,7 +185,7 @@ export type ResultToolCall = { id: string; timeoutMs: number | null };
 // The reference-shaped branch maps agent_id/wait/timeout onto the same wait
 // the native id/timeoutMs branch uses; null means wait until settlement.
 export function validateToolResult(value: unknown): ResultToolCall {
-  const params = parseJson(resultToolParams, value);
+  const params = validateJsonPayload(resultToolParams, value);
   if (!("agent_id" in params)) return { id: params.id, timeoutMs: params.timeoutMs ?? 0 };
   if (!params.wait) return { id: params.agent_id, timeoutMs: 0 };
   return {
@@ -194,7 +195,7 @@ export function validateToolResult(value: unknown): ResultToolCall {
 }
 
 export function validateToolSteer(value: unknown) {
-  const params = parseJson(steerToolParams, value);
+  const params = validateJsonPayload(steerToolParams, value);
   return "agent_id" in params ? { id: params.agent_id, message: params.message } : params;
 }
 
@@ -206,7 +207,7 @@ export function rejectOptions(value: Record<string, unknown>, options: readonly 
 
 export function validateToolSpawn(value: unknown) {
   try {
-    const params = parseJson(spawnToolParams, value);
+    const params = validateJsonPayload(spawnToolParams, value);
     return "subagent_type" in params
       ? {
           profile: params.subagent_type,
