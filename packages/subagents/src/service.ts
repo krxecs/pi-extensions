@@ -7,6 +7,7 @@ import {
   type Profile,
   type Progress,
   type RawPiRpc,
+  RUN_ERROR_CODES,
   type RunError,
   runChild,
 } from "./transport.js";
@@ -32,6 +33,20 @@ export type ChildRecord = {
   outcome?: Outcome;
 };
 type StoredRecord = ChildRecord & { locator: { cwd: string; cliPath?: string } };
+// Project the outcome at the exposure boundary: only the known Outcome and
+// RunError fields are copied, so additive nested keys written by a newer
+// version cannot flow into snapshots or replies. error.details stays open as
+// the payload channel it is.
+const snapshotError = (error: RunError) => ({
+  code: error.code,
+  message: error.message,
+  ...(error.details === undefined ? {} : { details: structuredClone(error.details) }),
+});
+const snapshotOutcome = (outcome: Outcome): Outcome => ({
+  kind: outcome.kind,
+  ...(outcome.result === undefined ? {} : { result: outcome.result }),
+  ...(outcome.error === undefined ? {} : { error: snapshotError(outcome.error) }),
+});
 // Explicit projection: a restored record may carry additive keys written by a
 // newer version, and they must never flow into snapshots or replies. Only the
 // public ChildRecord fields (plus the derived restoration and outcome) are
@@ -44,7 +59,7 @@ const snapshot = (record: StoredRecord): ChildRecord => ({
   createdAt: record.createdAt,
   updatedAt: record.updatedAt,
   restoration: { eligible: false, reason: record.restoration.reason },
-  ...(record.outcome ? { outcome: structuredClone(record.outcome) } : {}),
+  ...(record.outcome ? { outcome: snapshotOutcome(record.outcome) } : {}),
 });
 
 type RunEventBase = {
@@ -97,8 +112,10 @@ type SessionStore = {
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 // Validate the nested outcome at the restore boundary: a malformed terminal
-// result must not reach public records or replies. Error codes stay strings
-// here; enumerating RunErrorCode a second time would duplicate the union.
+// result must not reach public records or replies. The error code is checked
+// against RUN_ERROR_CODES — the same list that defines RunErrorCode — so a
+// stored code outside the closed set fails explicitly instead of narrowing
+// into a variant the type says cannot exist.
 const isOutcome = (value: unknown): value is Outcome => {
   if (!isPlainObject(value)) return false;
   if (value.kind !== "observed" && value.kind !== "uncertain") return false;
@@ -108,13 +125,16 @@ const isOutcome = (value: unknown): value is Outcome => {
   return (
     isPlainObject(error) &&
     typeof error.code === "string" &&
+    (RUN_ERROR_CODES as readonly string[]).includes(error.code) &&
     typeof error.message === "string" &&
     (error.details === undefined || isPlainObject(error.details))
   );
 };
-// Additive keys are tolerated so records written by a newer version stay
-// restorable; snapshot() projects them away before anything is exposed.
-const isChildRecord = (value: unknown): value is StoredRecord => {
+// Structural-only guard used to select the latest entry per id. The nested
+// outcome is validated after selection, so a malformed outcome on a newer
+// entry cannot let an older entry win. Additive keys are tolerated so records
+// written by a newer version stay restorable; snapshot() projects them away.
+const isChildRecordShape = (value: unknown): value is StoredRecord => {
   if (!value || typeof value !== "object") return false;
   const record = value as Partial<StoredRecord>;
   return (
@@ -130,8 +150,7 @@ const isChildRecord = (value: unknown): value is StoredRecord => {
     Number.isFinite(Date.parse(record.updatedAt ?? "")) &&
     !!record.restoration &&
     record.restoration.eligible === false &&
-    typeof record.restoration.reason === "string" &&
-    (record.outcome === undefined || isOutcome(record.outcome))
+    typeof record.restoration.reason === "string"
   );
 };
 const isActive = ({ status }: ChildRecord) =>
@@ -156,12 +175,16 @@ export class RunService {
     for (const entry of store.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== RECORD_ENTRY) continue;
       const record = entry.data;
-      if (!isChildRecord(record) || record.parentSessionId !== sessionId) continue;
+      if (!isChildRecordShape(record) || record.parentSessionId !== sessionId) continue;
       latest.set(record.id, record);
     }
     for (const source of latest.values()) {
       if (Date.parse(source.updatedAt) < cutoff) continue;
       const record = { ...source };
+      // The winner was chosen by identity before outcome validation, so a
+      // malformed outcome degrades to no outcome instead of letting an older
+      // entry resurface; active records get a fresh outcome below either way.
+      if (record.outcome !== undefined && !isOutcome(record.outcome)) delete record.outcome;
       if (isActive(record)) {
         record.status = "interrupted";
         record.outcome = {

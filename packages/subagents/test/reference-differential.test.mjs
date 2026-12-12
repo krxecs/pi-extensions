@@ -16,6 +16,12 @@ const { SessionLifecycleHandler } = await import(
 );
 const { AgentTool } = await import(new URL("../tools/agent-tool.ts", referenceEntry));
 const { AgentTypeRegistry } = await import(new URL("../config/agent-types.ts", referenceEntry));
+const { SubagentManager } = await import(
+  new URL("../lifecycle/subagent-manager.ts", referenceEntry)
+);
+const { ConcurrencyLimiter } = await import(
+  new URL("../lifecycle/concurrency-limiter.ts", referenceEntry)
+);
 const { createChildLifecyclePublisher } = await import(
   new URL("../lifecycle/child-lifecycle.ts", referenceEntry)
 );
@@ -54,11 +60,85 @@ function observerFor(events) {
   });
 }
 
-// Drive one initial reference run through the observer: created, started, finished.
-function driveInitialRun(observer, record) {
-  observer.onSubagentCreated(record);
-  observer.onSubagentRunStarted(record, "initial");
-  observer.onSubagentRunFinished(record, "initial");
+// The lifecycle order and terminal channel of an initial run are determined by
+// the reference runtime itself (Subagent.run -> complete/fail, and
+// SubagentEventsObserver.finishedChannel), so the success, failure, and abort
+// captures drive a real SubagentManager with a stubbed session factory instead
+// of prescribing the observer calls. The stub session is the small surface the
+// runtime consumes: a turn loop, a subscription seam, and teardown.
+function stubRuntimeSession(scenario) {
+  const loopStarted = Promise.withResolvers();
+  const budget = { used: 2, phase: "within" };
+  return {
+    loopStarted,
+    session: {
+      subscribe: () => () => {},
+      runTurnLoop: async (_prompt, opts) => {
+        loopStarted.resolve();
+        opts.onTurnBudget?.(budget);
+        if (scenario === "failure") throw new Error("fixture failure");
+        if (scenario === "abort") {
+          // Aborting before the first turn yields an empty answer, matching
+          // the reference session's early return on an aborted signal.
+          return await new Promise((resolve) => {
+            const settle = () => resolve({ responseText: "", turnBudget: budget });
+            if (opts.signal?.aborted) settle();
+            else opts.signal.addEventListener("abort", settle, { once: true });
+          });
+        }
+        return { responseText: "done", turnBudget: budget };
+      },
+      dispose: async () => {},
+      outputFile: undefined,
+      model: undefined,
+      thinkingLevel: undefined,
+    },
+  };
+}
+
+async function captureRuntimeScenario(scenario) {
+  const events = [];
+  let stub;
+  const manager = new SubagentManager({
+    createSubagentSession: async () => {
+      stub = stubRuntimeSession(scenario);
+      return stub.session;
+    },
+    limiter: new ConcurrencyLimiter(() => 1),
+    baseCwd: tmpdir(),
+    registry: {
+      resolveType: (name) => name,
+      isValidType: () => true,
+      resolveAgentConfig: () => ({}),
+    },
+    observer: observerFor(events),
+  });
+  try {
+    const id = manager.spawn(
+      { cwd: tmpdir(), systemPrompt: "", model: undefined, modelRegistry: {} },
+      "coding",
+      "do the task",
+      { description: "fixture task", background: { kind: "explicit", isBackground: true } },
+    );
+    if (scenario === "abort") {
+      // Abort once the run is underway, so the started event precedes the stop.
+      await stub.loopStarted.promise;
+      expect(manager.abort(id)).toBe(true);
+    }
+    await manager.getRecord(id).promise;
+    // The generated agent id and the elapsed time are volatile; everything
+    // else in the emitted payloads is runtime-determined and pinned as-is.
+    return events.map(({ channel, data }) => ({
+      channel,
+      data: {
+        ...data,
+        id: "<agent-id>",
+        ...(data.durationMs === undefined ? {} : { durationMs: "<duration-ms>" }),
+      },
+    }));
+  } finally {
+    await manager.dispose();
+  }
 }
 
 // Run a settings scenario against an isolated SettingsManager in a temp dir;
@@ -100,27 +180,14 @@ function captureReferenceChildScenario(scenario) {
 
 async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
   const events = [];
-  const observer = observerFor(events);
   const record = makeRecord();
   switch (scenario) {
     case "success":
-      driveInitialRun(observer, record);
+    case "failure":
+    case "abort":
+      // Driven through the real runtime; see captureRuntimeScenario.
+      events.push(...(await captureRuntimeScenario(scenario)));
       break;
-    case "failure": {
-      const failed = makeRecord({
-        status: "error",
-        result: undefined,
-        error: "fixture failure",
-        isTerminalError: () => true,
-      });
-      driveInitialRun(observer, failed);
-      break;
-    }
-    case "abort": {
-      const stopped = makeRecord({ status: "stopped", result: undefined });
-      driveInitialRun(observer, stopped);
-      break;
-    }
     case "steer": {
       const steerTool = new SteerTool(
         { getRecord: () => record },
@@ -221,6 +288,9 @@ test("pinned reference spawn tool schema matches the checked-in argument invento
   );
   expect(schema.required.sort()).toEqual(["description", "prompt", "subagent_type"]);
   expect(toolSchemaShape(schema)).toEqual(fixture.toolArgumentGaps.referenceSpawnTypes);
+  // The reference schema imposes no length cap on description; Pi's 1,024
+  // character cap is a documented gap, pinned on the Pi side.
+  expect(schema.properties.description.maxLength).toBeUndefined();
 });
 
 test("pinned reference result timeout rejects zero and accepts the timer boundary", async () => {

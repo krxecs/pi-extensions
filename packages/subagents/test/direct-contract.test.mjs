@@ -269,6 +269,12 @@ test("direct tools expose only supported argument names and reject reference opt
   );
   expect(nativeSpawn.required.sort()).toEqual(["profile", "prompt"]);
   expect(toolSchemaShape(nativeSpawn)).toEqual(referenceFixture.toolArgumentGaps.piSpawnTypes);
+  // Pi caps description at 1,024 characters in both spawn shapes; the pinned
+  // reference schema accepts any length. This is a documented gap, not parity,
+  // so the cap is pinned here instead of being compared through the schema
+  // shape inventory, which records only primitive types and optionality.
+  expect(nativeSpawn.properties.description.maxLength).toBe(1024);
+  expect(spawn.parameters.anyOf[1].properties.description.maxLength).toBe(1024);
   expect(
     Value.Check(spawn.parameters, {
       subagent_type: "coding",

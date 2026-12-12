@@ -56,7 +56,7 @@
           "durationMs": "number",
           "tokens": "{input:number,output:number,total:number}|undefined"
         },
-        "meaning": "initial run finished without terminal error; status may be stopped"
+        "meaning": "initial run finished with status 'completed'; stopped, aborted, and errored runs are announced on subagents:failed"
       },
       "gap": "Pi terminal records and outcomes have different shape; usage and reference status are absent."
     },
@@ -186,7 +186,7 @@
       "channel": "subagents:child:disposed",
       "payload": {
         "fields": { "sessionId": "string" },
-        "meaning": "child resources disposed in run finally"
+        "meaning": "child resources disposed; the runtime may defer disposal to a later retention sweep"
       },
       "gap": "Pi process cleanup does not expose the reference disposal event or payload."
     }
@@ -195,7 +195,7 @@
   "comparisonCaveats": [
     "the comparison is one-sided: reference traces pin reference payloads while piEvidence pins Pi channel and outcome facts, not payload equivalence",
     "subagents:* and subagents:child:* interleaving is not pinned: the two streams come from separate emitters, so only intra-stream order is compared",
-    "lifecycle order is pinned within each reference trace and re-verified against the pinned implementation on every test run; no cross-implementation order comparison exists because Pi emits none of the reference channels",
+    "lifecycle order for success, failure, and abort is determined by the reference runtime itself: those traces are captured by driving a real SubagentManager with a stubbed session factory, not by prescribing observer calls. steer and restart are single-event captures. No cross-implementation order comparison exists because Pi emits none of the reference channels",
     "child-lifecycle traces are captured by driving the reference publisher directly with runtime-shaped inputs: payloads are pinned, but cross-event scheduling is not, since the reference runtime can retain a settled child until a later sweep and the timing of events such as disposal relative to completion may differ in a live run"
   ],
   "piEvidence": {
@@ -310,7 +310,7 @@
         {
           "channel": "subagents:created",
           "data": {
-            "id": "fixture-1",
+            "id": "<agent-id>",
             "type": "coding",
             "description": "fixture task",
             "isBackground": true
@@ -318,21 +318,21 @@
         },
         {
           "channel": "subagents:started",
-          "data": { "id": "fixture-1", "type": "coding", "description": "fixture task" }
+          "data": { "id": "<agent-id>", "type": "coding", "description": "fixture task" }
         },
         {
           "channel": "subagents:completed",
           "data": {
-            "id": "fixture-1",
+            "id": "<agent-id>",
             "type": "coding",
             "description": "fixture task",
             "result": "done",
             "error": { "$undefined": true },
             "status": "completed",
-            "turnBudget": { "$undefined": true },
-            "toolUses": 2,
-            "durationMs": 250,
-            "tokens": { "input": 11, "output": 7, "total": 20 }
+            "turnBudget": { "used": 2, "phase": "within" },
+            "toolUses": 0,
+            "durationMs": "<duration-ms>",
+            "tokens": { "$undefined": true }
           }
         }
       ],
@@ -367,7 +367,7 @@
         {
           "channel": "subagents:created",
           "data": {
-            "id": "fixture-1",
+            "id": "<agent-id>",
             "type": "coding",
             "description": "fixture task",
             "isBackground": true
@@ -375,21 +375,21 @@
         },
         {
           "channel": "subagents:started",
-          "data": { "id": "fixture-1", "type": "coding", "description": "fixture task" }
+          "data": { "id": "<agent-id>", "type": "coding", "description": "fixture task" }
         },
         {
           "channel": "subagents:failed",
           "data": {
-            "id": "fixture-1",
+            "id": "<agent-id>",
             "type": "coding",
             "description": "fixture task",
             "result": { "$undefined": true },
             "error": "fixture failure",
             "status": "error",
-            "turnBudget": { "$undefined": true },
-            "toolUses": 2,
-            "durationMs": 250,
-            "tokens": { "input": 11, "output": 7, "total": 20 }
+            "turnBudget": { "used": 2, "phase": "within" },
+            "toolUses": 0,
+            "durationMs": "<duration-ms>",
+            "tokens": { "$undefined": true }
           }
         }
       ],
@@ -411,12 +411,12 @@
       "piReferenceEvents": []
     },
     "abort": {
-      "meaning": "an aborted run is reported on completed with stopped status, not failed",
+      "meaning": "an aborted run ends on the failed channel with stopped status and an empty result",
       "events": [
         {
           "channel": "subagents:created",
           "data": {
-            "id": "fixture-1",
+            "id": "<agent-id>",
             "type": "coding",
             "description": "fixture task",
             "isBackground": true
@@ -424,21 +424,21 @@
         },
         {
           "channel": "subagents:started",
-          "data": { "id": "fixture-1", "type": "coding", "description": "fixture task" }
+          "data": { "id": "<agent-id>", "type": "coding", "description": "fixture task" }
         },
         {
-          "channel": "subagents:completed",
+          "channel": "subagents:failed",
           "data": {
-            "id": "fixture-1",
+            "id": "<agent-id>",
             "type": "coding",
             "description": "fixture task",
-            "result": { "$undefined": true },
+            "result": "",
             "error": { "$undefined": true },
             "status": "stopped",
-            "turnBudget": { "$undefined": true },
-            "toolUses": 2,
-            "durationMs": 250,
-            "tokens": { "input": 11, "output": 7, "total": 20 }
+            "turnBudget": { "used": 2, "phase": "within" },
+            "toolUses": 0,
+            "durationMs": "<duration-ms>",
+            "tokens": { "$undefined": true }
           }
         }
       ],

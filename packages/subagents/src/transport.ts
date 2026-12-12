@@ -3,25 +3,32 @@ import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type RunErrorCode =
-  | "invalid_request"
-  | "unsupported_version"
-  | "unsupported_method"
-  | "unsupported_capability"
-  | "unknown_run"
-  | "unauthorized"
-  | "invalid_state"
-  | "capacity_exceeded"
-  | "capacity_wait_expired"
-  | "deadline_exceeded"
-  | "ui_blocked"
-  | "startup_failed"
-  | "transport_lost"
-  | "lease_conflict"
-  | "result_invalid"
-  | "result_unavailable"
-  | "planner_failed"
-  | "internal_error";
+/**
+ * The closed set of failure codes. The list exists once: `RunErrorCode` is
+ * derived from it, and the restore boundary validates stored codes against it,
+ * so the type and the runtime guard cannot drift apart.
+ */
+export const RUN_ERROR_CODES = [
+  "invalid_request",
+  "unsupported_version",
+  "unsupported_method",
+  "unsupported_capability",
+  "unknown_run",
+  "unauthorized",
+  "invalid_state",
+  "capacity_exceeded",
+  "capacity_wait_expired",
+  "deadline_exceeded",
+  "ui_blocked",
+  "startup_failed",
+  "transport_lost",
+  "lease_conflict",
+  "result_invalid",
+  "result_unavailable",
+  "planner_failed",
+  "internal_error",
+] as const;
+export type RunErrorCode = (typeof RUN_ERROR_CODES)[number];
 export type RunError = { code: RunErrorCode; message: string; details?: Record<string, unknown> };
 export type Outcome = { kind: "observed" | "uncertain"; result?: string; error?: RunError };
 export type RawPiRpc = {

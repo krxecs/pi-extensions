@@ -257,6 +257,69 @@ test("a separate Pi host process restores records and isolates a switched sessio
   }
 });
 
+test("restore selects the latest entry by identity and degrades a malformed outcome", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const entry = (data) => ({
+      type: "custom",
+      customType: "pixt-subagents:child-record:v1",
+      data,
+    });
+    const base = {
+      profile: "coding",
+      parentSessionId: "parent-1",
+      restoration: { eligible: false, reason: "fixture" },
+      locator: { cwd: f.directory },
+    };
+    const recent = (msAgo) => new Date(Date.now() - msAgo).toISOString();
+    const h = host(
+      { cwd: f.directory, env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir }, args },
+      {},
+      [
+        entry({
+          ...base,
+          id: "identity",
+          status: "running",
+          createdAt: recent(5000),
+          updatedAt: recent(5000),
+        }),
+        entry({
+          ...base,
+          id: "identity",
+          status: "completed",
+          createdAt: recent(5000),
+          updatedAt: recent(1000),
+          outcome: { kind: "bogus", error: { code: "invalid_request", message: "m" } },
+        }),
+        entry({
+          ...base,
+          id: "unknown-code",
+          status: "completed",
+          createdAt: recent(5000),
+          updatedAt: recent(1000),
+          outcome: { kind: "observed", error: { code: "not_a_real_code", message: "m" } },
+        }),
+      ],
+    );
+    // The newer entry wins by identity even when its outcome is malformed: a
+    // structurally valid terminal record must not lose to an older active one,
+    // which restore would convert to interrupted and silently resurrect.
+    const identity = await h.bus("getRecord", { id: "identity" });
+    expect(identity.result?.status, JSON.stringify(identity)).toBe("completed");
+    expect(identity.result?.outcome).toBeUndefined();
+    // Error codes outside the closed set fail validation explicitly, so the
+    // record restores with its outcome dropped instead of carrying a code the
+    // Outcome type says cannot exist.
+    const unknownCode = await h.bus("getRecord", { id: "unknown-code" });
+    expect(unknownCode.result?.status).toBe("completed");
+    expect(unknownCode.result?.outcome).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
 test("session file reopen restores an active child as interrupted and refuses unsafe resume", {
   timeout: 15000,
 }, async () => {
