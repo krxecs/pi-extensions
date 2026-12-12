@@ -1,0 +1,330 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ChildCapacity } from "./capacity.js";
+import {
+  checked,
+  methodParams,
+  resultToolParams,
+  runError,
+  spawnToolParams,
+  steerToolParams,
+  validateJSON,
+  validateJsonPayload,
+  validateToolResult,
+  validateToolSpawn,
+  validateToolSteer,
+  workflowCommandParams,
+  workflowParams,
+} from "./contract.js";
+import { MAX_PLAN_STEPS } from "./definitions.js";
+import { claimRequestBus, subscribeRequests } from "./event-api.js";
+import { publishFacade } from "./facade.js";
+import type { PlannerConfig } from "./planner.js";
+import {
+  type ChildRecord,
+  type Config,
+  DEFAULT_DIRECT_RECORD_TTL_MS,
+  MAX_TIMEOUT_MS,
+  RunFailure,
+  RunService,
+} from "./service.js";
+import { JOURNAL_QUOTA_DEFAULT_BYTES, type WorkflowReply, WorkflowService } from "./workflow.js";
+
+export type {
+  Method,
+  MethodResults,
+  Params,
+  Reply,
+  Request,
+  ResumeResult,
+  WorkflowRequest,
+} from "./contract.js";
+export type { ResumeOptions, SpawnOptions, SubagentRecord, SubagentsService } from "./facade.js";
+export { getSubagentsService } from "./facade.js";
+export type { ChildRecord, RunTerminal, RunUpdate } from "./service.js";
+export { RunFailure, VERIFIED_REFERENCE_CHANNELS } from "./service.js";
+export type { RawPiRpc, RunError, RunErrorCode } from "./transport.js";
+export type { WorkflowReply } from "./workflow.js";
+export { JOURNAL_QUOTA_DEFAULT_BYTES } from "./workflow.js";
+export type ForegroundConfig = Config;
+
+const workflowActions = new Set<string>(["launch", "status", "results", "stop", "continue"]);
+const reply = (value: unknown, failure = false) => ({
+  content: [{ type: "text" as const, text: JSON.stringify(value) }],
+  details: value,
+  ...(failure ? { isError: true } : {}),
+});
+const toolResult = (operation: () => Promise<unknown> | unknown) =>
+  Promise.resolve()
+    .then(operation)
+    .then(
+      (value) => reply(value),
+      (cause) => reply({ error: runError(cause) }, true),
+    );
+
+function registerTools(
+  pi: ExtensionAPI,
+  service: RunService,
+  session: (ctx: ExtensionContext) => string,
+) {
+  pi.registerTool({
+    name: "subagent",
+    label: "Subagent",
+    description:
+      "Run a coding task using a trusted named profile. Set foreground:false to retrieve it later by ID.",
+    parameters: spawnToolParams,
+    execute(_callId, input, signal, onUpdate, ctx) {
+      return toolResult(async () => {
+        const params = validateToolSpawn(input);
+        const parent = session(ctx);
+        const spawned = service.spawn(
+          parent,
+          params.profile,
+          params.prompt,
+          (phase, text, current) =>
+            onUpdate?.({
+              content: [
+                {
+                  type: "text",
+                  text: text ?? (phase === "starting" ? params.description || phase : phase),
+                },
+              ],
+              details: current,
+            }),
+        );
+        if (params.foreground === false) return spawned;
+        const abort = () => service.abort(parent, spawned.id);
+        signal?.addEventListener("abort", abort, { once: true });
+        if (signal?.aborted) abort();
+        try {
+          return await service.settle(parent, spawned.id);
+        } finally {
+          signal?.removeEventListener("abort", abort);
+        }
+      }).then((result) =>
+        (result.details as ChildRecord)?.status === "failed" ? reply(result.details, true) : result,
+      );
+    },
+  });
+  pi.registerTool({
+    name: "get_subagent_result",
+    label: "Get subagent result",
+    description:
+      "Retrieve a parent-session child record, optionally waiting without cancelling it.",
+    parameters: resultToolParams,
+    execute(_id, input, signal, _onUpdate, ctx) {
+      return toolResult(() => {
+        const { id, timeoutMs } = validateToolResult(input);
+        return service.wait(session(ctx), [id], { timeoutMs, signal });
+      });
+    },
+  });
+  pi.registerTool({
+    name: "steer_subagent",
+    label: "Steer subagent",
+    description: "Steer a running child; acceptance does not prove delivery.",
+    parameters: steerToolParams,
+    execute(_id, input, _signal, _onUpdate, ctx) {
+      return toolResult(() => {
+        const { id, message } = validateToolSteer(input);
+        return service.steer(session(ctx), id, message);
+      });
+    },
+  });
+  pi.registerTool({
+    name: "abort_subagent",
+    label: "Abort subagent",
+    description: "Request cancellation of a child.",
+    parameters: methodParams.abort,
+    execute(_id, input, _signal, _onUpdate, ctx) {
+      return toolResult(() =>
+        service.abort(session(ctx), validateJsonPayload(methodParams.abort, input).id),
+      );
+    },
+  });
+}
+
+/** Profiles are trusted host configuration, never supplied by the model. */
+export function createSubagentsExtension(config: Config) {
+  const childSlots = config.childSlots ?? 4;
+  const timeoutMs = config.timeoutMs ?? 600_000;
+  const abortGraceMs = config.abortGraceMs ?? 30_000;
+  const directRecordTtlMs = config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS;
+  if (!Number.isSafeInteger(childSlots) || childSlots < 1 || childSlots > 64)
+    throw new Error("Invalid child slot limit");
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS)
+    throw new Error("Invalid child deadline");
+  if (!Number.isSafeInteger(abortGraceMs) || abortGraceMs < 1 || abortGraceMs > 60_000)
+    throw new Error("Invalid abort grace");
+  if (!Number.isSafeInteger(directRecordTtlMs) || directRecordTtlMs < 1)
+    throw new Error("Invalid direct record retention TTL");
+  const plannerDeadlineMs = config.plannerDeadlineMs ?? 30_000;
+  if (
+    !Number.isSafeInteger(plannerDeadlineMs) ||
+    plannerDeadlineMs < 1 ||
+    plannerDeadlineMs > MAX_TIMEOUT_MS
+  )
+    throw new Error("Invalid planner deadline");
+  const capacityWaitMs = config.capacityWaitMs ?? 60_000;
+  if (
+    !Number.isSafeInteger(capacityWaitMs) ||
+    capacityWaitMs < 1 ||
+    capacityWaitMs > MAX_TIMEOUT_MS
+  )
+    throw new Error("Invalid capacity wait");
+  const parallelSteps = config.parallelSteps ?? 2;
+  // Parallelism beyond the maximum plan size has no effect, so the bound is the plan cap.
+  if (!Number.isSafeInteger(parallelSteps) || parallelSteps < 1 || parallelSteps > MAX_PLAN_STEPS)
+    throw new Error("Invalid workflow parallel steps");
+  const activeRuns = config.activeRuns ?? 2;
+  if (!Number.isSafeInteger(activeRuns) || activeRuns < 1 || activeRuns > 64)
+    throw new Error("Invalid workflow active runs");
+  const journalQuotaBytes = config.journalQuotaBytes ?? JOURNAL_QUOTA_DEFAULT_BYTES;
+  // Hosts may tighten the shipped 100 MiB journal quota, but every override stays within a
+  // validated positive upper bound.
+  if (
+    !Number.isSafeInteger(journalQuotaBytes) ||
+    journalQuotaBytes < 1 ||
+    journalQuotaBytes > 10 * 1024 * 1024 * 1024
+  )
+    throw new Error("Invalid journal quota");
+  // The planner is trusted host configuration like every other profile; without it, instruction
+  // launches are refused rather than silently planned by an arbitrary profile.
+  let planner: PlannerConfig | undefined;
+  if (config.plannerProfile !== undefined) {
+    const plannerProfile = config.profiles[config.plannerProfile];
+    if (!plannerProfile) throw new Error("Invalid planner profile");
+    if (
+      (plannerProfile.args ?? []).some(
+        (arg) => arg === "--tools" || arg === "-t" || arg.startsWith("--tools="),
+      )
+    )
+      throw new Error("Planner profile must not re-enable tools");
+    planner = {
+      name: config.plannerProfile,
+      profile: plannerProfile,
+      deadlineMs: plannerDeadlineMs,
+    };
+  }
+  return (pi: ExtensionAPI): void => {
+    const releaseBus = claimRequestBus(pi.events);
+    if (!releaseBus) return;
+    // One shared pool bounds direct calls and workflow steps together; direct callers fail
+    // fast while workflow steps wait opportunistically.
+    const capacity = new ChildCapacity(childSlots);
+    const service = new RunService(pi, config, capacity);
+    const workflows = new WorkflowService(
+      config.profiles,
+      abortGraceMs,
+      planner,
+      capacity,
+      capacityWaitMs,
+      parallelSteps,
+      activeRuns,
+      journalQuotaBytes,
+    );
+    let active: { id: string; ctx: ExtensionContext } | undefined;
+    let unloaded = false;
+    const session = (ctx: ExtensionContext) => {
+      if (unloaded) throw new RunFailure("invalid_state", "Subagent extension is unloaded");
+      const manager = ctx.sessionManager;
+      const id = manager.getSessionId();
+      if (!id) throw new RunFailure("invalid_state", "No current parent session context");
+      const store = manager as Partial<Parameters<typeof service.attachSession>[1]>;
+      if (store.getEntries && store.appendCustomEntry)
+        service.attachSession(id, {
+          getEntries: store.getEntries.bind(manager),
+          appendCustomEntry: store.appendCustomEntry.bind(manager),
+        });
+      return id;
+    };
+    // Tools resolve the parent from their own call context; the request bus and
+    // facade resolve the cached active session (parent below). The two can only
+    // diverge when a tool executes outside the active session, which Pi does not
+    // do: tool calls are dispatched by the session whose runtime issued them.
+    const parent = () => {
+      try {
+        if (active && active.ctx.sessionManager.getSessionId() === active.id) return active;
+      } catch {
+        // Pi invalidates extension contexts when replacing the session runtime.
+      }
+      throw new RunFailure("invalid_state", "No current parent session context");
+    };
+    async function workflow(
+      input: unknown,
+      ctx: ExtensionContext,
+      signal?: AbortSignal,
+      human = false,
+    ): Promise<WorkflowReply> {
+      const action =
+        input && typeof input === "object" && "action" in input && typeof input.action === "string"
+          ? input.action.slice(0, 256)
+          : "";
+      try {
+        validateJSON(input);
+        if (
+          input &&
+          typeof input === "object" &&
+          "version" in input &&
+          typeof input.version === "number" &&
+          Number.isSafeInteger(input.version) &&
+          input.version !== 1
+        )
+          throw new RunFailure("unsupported_version", "Unsupported workflow version");
+        if (action && !workflowActions.has(action) && !(human && action === "recover"))
+          throw new RunFailure("unsupported_method", "Unsupported workflow action");
+        const request = checked(human ? workflowCommandParams : workflowParams, input);
+        return await workflows.action(request, ctx, session(ctx), signal);
+      } catch (cause) {
+        return { version: 1, action, ok: false, error: runError(cause) };
+      }
+    }
+    const unpublish = publishFacade(service, () => parent().id);
+    const unsubscribe = subscribeRequests(pi.events, service, config, parent);
+    pi.on("session_start", async (_event, ctx) => {
+      active = undefined;
+      active = { id: session(ctx), ctx };
+      await workflows.recover(ctx);
+    });
+    pi.on("session_shutdown", async () => {
+      unloaded = true;
+      active = undefined;
+      unsubscribe?.();
+      releaseBus();
+      unpublish();
+      await Promise.all([service.shutdown(), workflows.shutdown()]);
+    });
+    registerTools(pi, service, session);
+    pi.registerTool({
+      name: "workflow",
+      label: "Workflow",
+      description:
+        "Launch, inspect, retrieve results from, or stop a version-1 workflow from a saved definition or one-off instructions.",
+      parameters: workflowParams,
+      async execute(_id, input, signal, _onUpdate, ctx) {
+        const response = await workflow(input, ctx, signal);
+        return reply(response, !response.ok);
+      },
+    });
+    if (typeof pi.registerCommand === "function")
+      pi.registerCommand("workflow", {
+        description: "Control a workflow using a JSON version-1 action envelope",
+        handler: async (args, ctx) => {
+          let response: WorkflowReply;
+          try {
+            response = await workflow(JSON.parse(args), ctx, undefined, true);
+          } catch {
+            response = {
+              version: 1,
+              action: "",
+              ok: false,
+              error: { code: "invalid_request", message: "Expected a JSON workflow action" },
+            };
+          }
+          ctx.ui.notify(JSON.stringify(response), response.ok ? "info" : "error");
+        },
+      });
+  };
+}
+export default function subagents(pi: ExtensionAPI): void {
+  createSubagentsExtension({ profiles: { coding: { cwd: process.cwd() } } })(pi);
+}
