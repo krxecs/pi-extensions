@@ -128,14 +128,21 @@ async function captureRuntimeScenario(scenario) {
     await manager.getRecord(id).promise;
     // The generated agent id and the elapsed time are volatile; everything
     // else in the emitted payloads is runtime-determined and pinned as-is.
-    return events.map(({ channel, data }) => ({
-      channel,
-      data: {
-        ...data,
-        id: "<agent-id>",
-        ...(data.durationMs === undefined ? {} : { durationMs: "<duration-ms>" }),
-      },
-    }));
+    return events.map(({ channel, data }) => {
+      expect(data.id, `${channel} agent id`).toBe(id);
+      if (data.durationMs !== undefined) {
+        expect(Number.isFinite(data.durationMs), `${channel} finite duration`).toBe(true);
+        expect(data.durationMs, `${channel} duration`).toBeGreaterThanOrEqual(0);
+      }
+      return {
+        channel,
+        data: {
+          ...data,
+          id: "<agent-id>",
+          ...(data.durationMs === undefined ? {} : { durationMs: "<duration-ms>" }),
+        },
+      };
+    });
   } finally {
     await manager.dispose();
   }

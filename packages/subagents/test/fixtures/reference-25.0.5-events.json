@@ -537,6 +537,7 @@
       "timeout uses seconds on reference get_subagent_result and milliseconds on Pi get_subagent_result",
       "Pi maps the reference run_in_background option to foreground (run_in_background !== true)",
       "Pi caps the reference-shaped timeout at 3600 seconds (its wait limit); the reference accepts up to 2,147,483.647 seconds",
+      "Pi sets minLength to 1 and maxLength to 65536 (MAX_TEXT_LENGTH) for spawn prompts and steer messages in both argument shapes; the reference schemas impose no length bounds",
       "Pi caps description at 1,024 characters in both spawn shapes; the reference schema accepts any length",
       "reference agent definitions and resume behavior are not provided by Pi profiles",
       "imports and service facade types are not drop-in compatible"

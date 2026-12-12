@@ -33,6 +33,7 @@ export type ChildRecord = {
   outcome?: Outcome;
 };
 type StoredRecord = ChildRecord & { locator: { cwd: string; cliPath?: string } };
+type StoredRecordCandidate = Omit<StoredRecord, "outcome"> & { outcome?: unknown };
 // Project the outcome at the exposure boundary: only the known Outcome and
 // RunError fields are copied, so additive nested keys written by a newer
 // version cannot flow into snapshots or replies. error.details stays open as
@@ -134,9 +135,9 @@ const isOutcome = (value: unknown): value is Outcome => {
 // outcome is validated after selection, so a malformed outcome on a newer
 // entry cannot let an older entry win. Additive keys are tolerated so records
 // written by a newer version stay restorable; snapshot() projects them away.
-const isChildRecordShape = (value: unknown): value is StoredRecord => {
+const isChildRecordShape = (value: unknown): value is StoredRecordCandidate => {
   if (!value || typeof value !== "object") return false;
-  const record = value as Partial<StoredRecord>;
+  const record = value as Partial<StoredRecordCandidate>;
   return (
     typeof record.id === "string" &&
     typeof record.profile === "string" &&
@@ -170,7 +171,7 @@ export class RunService {
     this.stores.set(sessionId, store);
     if (this.loaded.has(sessionId)) return;
     this.loaded.add(sessionId);
-    const latest = new Map<string, StoredRecord>();
+    const latest = new Map<string, StoredRecordCandidate>();
     const cutoff = Date.now() - (this.config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS);
     for (const entry of store.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== RECORD_ENTRY) continue;
@@ -180,11 +181,11 @@ export class RunService {
     }
     for (const source of latest.values()) {
       if (Date.parse(source.updatedAt) < cutoff) continue;
-      const record = { ...source };
       // The winner was chosen by identity before outcome validation, so a
       // malformed outcome degrades to no outcome instead of letting an older
       // entry resurface; active records get a fresh outcome below either way.
-      if (record.outcome !== undefined && !isOutcome(record.outcome)) delete record.outcome;
+      const { outcome, ...fields } = { ...source };
+      const record: StoredRecord = isOutcome(outcome) ? { ...fields, outcome } : fields;
       if (isActive(record)) {
         record.status = "interrupted";
         record.outcome = {
