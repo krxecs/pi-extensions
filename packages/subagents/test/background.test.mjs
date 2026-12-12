@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { removeDirectory } from "./cleanup.mjs";
 import { expectPiDifferential } from "./differential.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
@@ -36,7 +37,7 @@ async function fixture(delayMs = 0) {
     requests: () => requests,
     close: async () => {
       await new Promise((resolve) => server.close(resolve));
-      await rm(directory, { recursive: true, force: true });
+      await removeDirectory(directory);
     },
   };
 }
@@ -243,13 +244,13 @@ test("a predeclared workflow journals intent and keeps full results out of statu
     const journal = JSON.parse(
       await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
     );
-    expect(journal.attempt.intentAt).toBeTruthy();
-    expect(journal.attempt.state).toBe("succeeded_observed");
+    expect(journal.attempts[0].intentAt).toBeTruthy();
+    expect(journal.attempts[0].state).toBe("succeeded_observed");
 
     // Simulate restart after durable dispatch intent but before terminal observation.
     journal.state = "active";
-    journal.attempt.state = "running";
-    delete journal.attempt.observation;
+    journal.attempts[0].state = "running";
+    delete journal.attempts[0].observation;
     await writeFile(
       path.join(f.directory, ".pixt", "workflows", `${id}.json`),
       JSON.stringify(journal),
@@ -259,7 +260,7 @@ test("a predeclared workflow journals intent and keeps full results out of statu
     expect(recovered.details).toMatchObject({ ok: true });
     expect(recovered.details.result.state).toBe("interrupted");
     expect(recovered.details.result.steps[0].state).toBe("uncertain");
-    expect(recovered.details.result.steps[0].attemptId).toBe(journal.attempt.id);
+    expect(recovered.details.result.steps[0].attemptId).toBe(journal.attempts[0].id);
     const repeatedStop = await h.call("workflow", { version: 1, action: "stop", params: { id } });
     expect(repeatedStop.details.result.state).toBe("interrupted");
   } finally {
@@ -290,8 +291,8 @@ test("a Pi host crash after workflow dispatch restores uncertainty without retry
     expect(f.requests()).toBeGreaterThan(0);
     const journalPath = path.join(workspace, ".pixt", "workflows", `${started.id}.json`);
     const beforeCrash = JSON.parse(await readFile(journalPath, "utf8"));
-    expect(beforeCrash.attempt.intentAt).toBeTruthy();
-    expect(beforeCrash.attempt.state).toBe("running");
+    expect(beforeCrash.attempts[0].intentAt).toBeTruthy();
+    expect(beforeCrash.attempts[0].state).toBe("running");
     const competingController = await runProcessHost(
       "workflow-inspect",
       workspace,
@@ -320,7 +321,7 @@ test("a Pi host crash after workflow dispatch restores uncertainty without retry
     );
     expect(recovered.status.state).toBe("interrupted");
     expect(recovered.status.steps[0].state).toBe("uncertain");
-    expect(recovered.status.steps[0].attemptId).toBe(beforeCrash.attempt.id);
+    expect(recovered.status.steps[0].attemptId).toBe(beforeCrash.attempts[0].id);
     expect(recovered.stop.result.state).toBe("interrupted");
     expect(f.requests()).toBe(requestCount);
   } finally {
@@ -361,7 +362,7 @@ test("workflow stop journals one cancellation request and does not retry a dispa
     const journal = JSON.parse(
       await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
     );
-    expect(journal.attempt.cancellationRequestedAt).toEqual(expect.any(String));
+    expect(journal.attempts[0].cancellationRequestedAt).toEqual(expect.any(String));
     expect((await h.call("workflow", stop)).details).toEqual(human);
     const results = await h.call("workflow", { version: 1, action: "results", params: { id } });
     expect(results.details.result.items).toMatchObject([
@@ -509,8 +510,8 @@ for (const window of ["intent", "observation"]) {
       if (window === "observation") expect(JSON.parse(marker).result).toBe("BACKGROUND_OK");
       const journalFile = path.join(f.directory, ".pixt", "workflows", `${id}.json`);
       const before = JSON.parse(await readFile(journalFile, "utf8"));
-      expect(before.attempt).toMatchObject({ state: "running", intentAt: expect.any(String) });
-      expect(before.attempt).not.toHaveProperty("observation");
+      expect(before.attempts[0]).toMatchObject({ state: "running", intentAt: expect.any(String) });
+      expect(before.attempts[0]).not.toHaveProperty("observation");
       process.kill(-parent.child.pid, "SIGKILL");
       await exited;
       // Both controllers try to recover the same orphan. Only one generation may win.
@@ -529,11 +530,13 @@ for (const window of ["intent", "observation"]) {
       const after = JSON.parse(await readFile(journalFile, "utf8"));
       expect(after).toMatchObject({
         state: "interrupted",
-        attempt: {
-          id: before.attempt.id,
-          state: "uncertain",
-          generation: before.attempt.generation + 1,
-        },
+        attempts: [
+          {
+            id: before.attempts[0].id,
+            state: "uncertain",
+            generation: before.attempts[0].generation + 1,
+          },
+        ],
       });
       expect(f.requests()).toBe(window === "intent" ? 0 : 1);
     } finally {

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { ChildCapacity } from "./capacity.js";
 import {
   checked,
   methodParams,
@@ -13,6 +14,7 @@ import {
   validateToolSteer,
   workflowParams,
 } from "./contract.js";
+import { MAX_PLAN_STEPS } from "./definitions.js";
 import { claimRequestBus, subscribeRequests } from "./event-api.js";
 import { publishFacade } from "./facade.js";
 import type { PlannerConfig } from "./planner.js";
@@ -160,6 +162,20 @@ export function createSubagentsExtension(config: Config) {
     plannerDeadlineMs > MAX_TIMEOUT_MS
   )
     throw new Error("Invalid planner deadline");
+  const capacityWaitMs = config.capacityWaitMs ?? 60_000;
+  if (
+    !Number.isSafeInteger(capacityWaitMs) ||
+    capacityWaitMs < 1 ||
+    capacityWaitMs > MAX_TIMEOUT_MS
+  )
+    throw new Error("Invalid capacity wait");
+  const parallelSteps = config.parallelSteps ?? 2;
+  // Parallelism beyond the maximum plan size has no effect, so the bound is the plan cap.
+  if (!Number.isSafeInteger(parallelSteps) || parallelSteps < 1 || parallelSteps > MAX_PLAN_STEPS)
+    throw new Error("Invalid workflow parallel steps");
+  const activeRuns = config.activeRuns ?? 2;
+  if (!Number.isSafeInteger(activeRuns) || activeRuns < 1 || activeRuns > 64)
+    throw new Error("Invalid workflow active runs");
   // The planner is trusted host configuration like every other profile; without it, instruction
   // launches are refused rather than silently planned by an arbitrary profile.
   let planner: PlannerConfig | undefined;
@@ -181,8 +197,19 @@ export function createSubagentsExtension(config: Config) {
   return (pi: ExtensionAPI): void => {
     const releaseBus = claimRequestBus(pi.events);
     if (!releaseBus) return;
-    const service = new RunService(pi, config);
-    const workflows = new WorkflowService(config.profiles, abortGraceMs, planner);
+    // One shared pool bounds direct calls and workflow steps together; direct callers fail
+    // fast while workflow steps wait opportunistically.
+    const capacity = new ChildCapacity(childSlots);
+    const service = new RunService(pi, config, capacity);
+    const workflows = new WorkflowService(
+      config.profiles,
+      abortGraceMs,
+      planner,
+      capacity,
+      capacityWaitMs,
+      parallelSteps,
+      activeRuns,
+    );
     let active: { id: string; ctx: ExtensionContext } | undefined;
     let unloaded = false;
     const session = (ctx: ExtensionContext) => {

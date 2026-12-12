@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { removeDirectory } from "./cleanup.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
@@ -49,7 +50,7 @@ async function fixture({ plannerDelayMs = 0, plannerContent = PLAN_CONTENT } = {
     codingRequests: () => codingRequests,
     close: async () => {
       await new Promise((resolve) => server.close(resolve));
-      await rm(directory, { recursive: true, force: true });
+      await removeDirectory(directory);
     },
   };
 }
@@ -342,7 +343,7 @@ test("a generated plan failing validation fails the launch before any dispatch",
   }
 });
 
-test("a valid multi-step plan is refused as unsupported before any dispatch", {
+test("a valid multi-step plan is dispatched in dependency order", {
   timeout: 20000,
 }, async () => {
   const f = await fixture({
@@ -355,14 +356,17 @@ test("a valid multi-step plan is refused as unsupported before any dispatch", {
   });
   try {
     const h = host(profileFor(f.directory), { planner: true });
-    const rejected = await h.call(oneOffLaunch(`${PLAN_MARK} summarize the repository`));
-    expect(rejected.details).toMatchObject({
-      ok: false,
-      error: { code: "unsupported_capability" },
-    });
+    const launched = await h.call(oneOffLaunch(`${PLAN_MARK} summarize the repository`));
+    expect(launched.details).toMatchObject({ ok: true });
+    const { id } = launched.details.result;
+    const status = await waitForStatus(h, id);
+    expect(status.details.result.state).toBe("completed");
+    expect(status.details.result.steps).toMatchObject([
+      { id: "first", state: "succeeded_observed" },
+      { id: "second", state: "succeeded_observed" },
+    ]);
     expect(f.plannerRequests()).toBe(1);
-    expect(f.codingRequests()).toBe(0);
-    await expect(realpath(path.join(f.directory, ".pixt", "workflows"))).rejects.toThrow();
+    expect(f.codingRequests()).toBe(2);
   } finally {
     await f.close();
   }
