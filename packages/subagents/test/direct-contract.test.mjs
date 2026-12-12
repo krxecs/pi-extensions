@@ -229,7 +229,7 @@ async function rpcFixture() {
     const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
     createInterface({ input: process.stdin }).on('line', line => {
       const request = JSON.parse(line);
-      send({ type: 'response', id: request.id, command: request.type, success: true,
+      send({ type: 'response', id: request.id, command: request.type, success: request.type !== 'steer',
         data: request.type === 'prompt' ? { disposition: 'started' } : {} });
       if (request.type === 'prompt' && request.message !== 'hold') {
         send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'streamed' } });
@@ -567,10 +567,14 @@ test("steer and abort run paths emit no unverified reference channels", async ()
     await h.request(request("hold", "spawn", { profile: "coding", prompt: "hold" }));
     const id = h.replies().at(-1).result.id;
     const service = pkg.getSubagentsService();
-    for (let attempt = 0; attempt < 100 && service.getRecord(id).status !== "running"; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    expect(service.getRecord(id).status).toBe("running");
+    await expect
+      .poll(() =>
+        h.emitted.some(
+          ({ name, value }) =>
+            name === "multiagent:v1:run:update" && value.id === id && value.phase === "running",
+        ),
+      )
+      .toBe(true);
 
     const steerStart = h.emitted.length;
     expect(await service.steer(id, "change course")).toBe(false);
