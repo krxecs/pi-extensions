@@ -14,6 +14,17 @@ import {
 import path from "node:path";
 import { type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { WorkflowRequest } from "./contract.js";
+import {
+  DEFINITION_NAME,
+  definitionSha256,
+  readDefinitionFile,
+  resolveStepCwd,
+  type SavedDefinition,
+  validateDefinition,
+  validateInputs,
+  type WorkflowScope,
+  type WorkflowStep,
+} from "./definitions.js";
 import { RunFailure } from "./service.js";
 import {
   defaultCliPath,
@@ -38,13 +49,28 @@ export type WorkflowReply =
   | Awaited<ReturnType<WorkflowService["action"]>>
   | { version: 1; action: string; ok: false; error: RunError };
 type Location = { root: string; originCwd: string; scope: Scope };
+type FrozenPlan = {
+  version: 1;
+  scope: Scope;
+  inputs: Record<string, unknown>;
+  inputSchema: Record<string, unknown>;
+  steps: WorkflowStep[];
+};
+type DefinitionIdentity = {
+  name: string;
+  scope: WorkflowScope;
+  sha256: string;
+  snapshot: SavedDefinition;
+};
 type WorkflowJournal = {
   version: 1;
   id: string;
   scope: Scope;
   origin: { sessionId: string; cwd: string };
   state: WorkflowRunState;
-  plan: Launch["plan"];
+  plan: FrozenPlan;
+  /** Additive from the saved-definition release; journals written before it stay readable. */
+  definition?: DefinitionIdentity;
   effectiveSettings: {
     profile: string;
     cwd: string;
@@ -54,6 +80,7 @@ type WorkflowJournal = {
     allowConfirm: boolean;
     timeoutMs: number;
     abortGraceMs: number;
+    tools?: { allow?: string[]; deny?: string[] };
   };
   attempt: {
     id: string;
@@ -205,7 +232,12 @@ async function canonicalProjectRoot(cwd: string) {
   }
 }
 
-async function storage(ctx: ExtensionContext, scope: Scope, create = false): Promise<Location> {
+async function storage(
+  ctx: ExtensionContext,
+  scope: Scope,
+  create = false,
+  components: readonly string[] = ["workflows"],
+): Promise<Location> {
   if (scope === "project" && !ctx.isProjectTrusted?.())
     throw new RunFailure("unauthorized", "Project workflow storage requires a trusted project");
   const originCwd = scope === "project" ? await canonicalProjectRoot(ctx.cwd) : ctx.cwd;
@@ -217,7 +249,7 @@ async function storage(ctx: ExtensionContext, scope: Scope, create = false): Pro
       throw error;
     });
   }
-  for (const component of scope === "project" ? [".pixt", "workflows"] : ["workflows"]) {
+  for (const component of scope === "project" ? [".pixt", ...components] : components) {
     const parent = root;
     root = path.join(root, component);
     if (create) {
@@ -290,6 +322,15 @@ function statusOf(journal: WorkflowJournal) {
     origin: journal.origin,
     state: journal.state,
     plan: journal.plan,
+    ...(journal.definition
+      ? {
+          definition: {
+            name: journal.definition.name,
+            scope: journal.definition.scope,
+            sha256: journal.definition.sha256,
+          },
+        }
+      : {}),
     effectiveSettings: journal.effectiveSettings,
     steps: [
       {
@@ -370,11 +411,42 @@ export class WorkflowService {
   }
 
   private async launch(request: Launch, ctx: ExtensionContext, sessionId: string) {
-    const { scope, plan } = structuredClone(request);
-    if (plan.scope !== scope) throw new RunFailure("invalid_request", "Workflow scope mismatch");
-    const step = plan.steps[0];
-    if (!step || !Object.hasOwn(this.profiles, step.profile))
-      throw new RunFailure("invalid_request", "Unavailable workflow profile");
+    const { scope, source } = structuredClone(request);
+    if (!DEFINITION_NAME.test(source.name))
+      throw new RunFailure("invalid_request", "Invalid workflow definition name");
+    // Name lookup prefers the project's own definition and falls back to user storage for
+    // project scope only; user-scope launches read user storage alone. A definition that
+    // exists but is malformed rejects the launch instead of falling back.
+    const candidates: { scope: WorkflowScope; location: Location }[] = [];
+    if (scope === "project")
+      candidates.push({
+        scope: "project",
+        location: await storage(ctx, "project", false, ["definitions"]),
+      });
+    candidates.push({
+      scope: "user",
+      location: await storage(ctx, "user", false, ["definitions"]),
+    });
+    let found: { definition: SavedDefinition; bytes: Buffer } | undefined;
+    for (const candidate of candidates) {
+      const file = path.join(candidate.location.root, `${source.name}.json`);
+      if (!(await exists(file))) continue;
+      const { bytes, value } = await readDefinitionFile(file);
+      found = {
+        bytes,
+        definition: validateDefinition(value, source.name, candidate.scope, this.profiles),
+      };
+      break;
+    }
+    if (!found) throw new RunFailure("invalid_request", "Unknown workflow definition");
+    validateInputs(source.inputs, found.definition.inputSchema);
+    const steps = found.definition.source.plan.steps;
+    if (steps.length > 1)
+      throw new RunFailure(
+        "unsupported_capability",
+        "Dependent-step execution is not supported in this release",
+      );
+    const step = steps[0];
     const configured = this.profiles[step.profile];
     if (!configured) throw new RunFailure("invalid_request", "Unavailable workflow profile");
     const profile = {
@@ -383,9 +455,27 @@ export class WorkflowService {
       env: { ...(configured.env ?? process.env) },
     };
     const environment = configured.env ? "configured" : "inherited";
-    profile.cwd = await realpath(profile.cwd);
-    profile.cliPath = path.resolve(profile.cwd, profile.cliPath ?? defaultCliPath);
     const location = await storage(ctx, scope, true);
+    const base = scope === "project" ? location.originCwd : await realpath(ctx.cwd);
+    const profileBase = await realpath(configured.cwd);
+    const declaredTools = step.settings?.tools;
+    // Deny wins: an explicitly denied tool is removed from the effective allowlist even when
+    // another layer allows it. This is declarative policy, not an OS sandbox.
+    const effectiveTools =
+      declaredTools === undefined
+        ? undefined
+        : {
+            ...(declaredTools.allow !== undefined
+              ? {
+                  allow: declaredTools.allow.filter(
+                    (tool) => !(declaredTools.deny ?? []).includes(tool),
+                  ),
+                }
+              : {}),
+            ...(declaredTools.deny !== undefined ? { deny: declaredTools.deny } : {}),
+          };
+    profile.cliPath = path.resolve(profileBase, profile.cliPath ?? defaultCliPath);
+    profile.cwd = await resolveStepCwd(step, base, profileBase);
     const id = randomUUID();
     const lease = await acquire(location.root, id);
     const stamp = now();
@@ -395,7 +485,19 @@ export class WorkflowService {
       scope,
       origin: { sessionId, cwd: location.originCwd },
       state: "active",
-      plan,
+      plan: {
+        version: 1,
+        scope,
+        inputs: structuredClone(source.inputs),
+        inputSchema: found.definition.inputSchema,
+        steps,
+      },
+      definition: {
+        name: found.definition.name,
+        scope: found.definition.scope,
+        sha256: definitionSha256(found.bytes),
+        snapshot: found.definition,
+      },
       effectiveSettings: {
         profile: step.profile,
         cwd: profile.cwd,
@@ -405,6 +507,7 @@ export class WorkflowService {
         allowConfirm: profile.allowConfirm === true,
         timeoutMs: deadlineMs,
         abortGraceMs: this.abortGraceMs,
+        ...(effectiveTools !== undefined ? { tools: effectiveTools } : {}),
       },
       attempt: {
         id: randomUUID(),
@@ -420,6 +523,22 @@ export class WorkflowService {
       await persist(lease, journal);
       await assertLease(lease);
       if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
+      // Final policy fence: revalidate the workspace immediately before dispatch so a
+      // workspace swapped in after validation cannot receive the child.
+      const dispatchWorkspace = await resolveStepCwd(step, base, profileBase);
+      if (dispatchWorkspace !== profile.cwd) {
+        journal.state = "failed";
+        journal.attempt.state = "failed_observed";
+        journal.attempt.observation = {
+          kind: "observed",
+          error: {
+            code: "unauthorized",
+            message: "Workflow workspace policy changed before dispatch",
+          },
+        };
+        await persist(lease, journal);
+        throw new RunFailure("unauthorized", "Workflow workspace policy changed before dispatch");
+      }
     } catch (error) {
       await release(lease);
       throw error;

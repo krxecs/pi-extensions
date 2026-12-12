@@ -228,7 +228,7 @@ export function createSubagentsExtension(config: Config) {
       name: "workflow",
       label: "Workflow",
       description:
-        "Launch, inspect, retrieve results from, or stop a versioned single-step predeclared workflow.",
+        "Launch, inspect, retrieve results from, or stop a version-1 workflow from a saved definition.",
       parameters: workflowParams,
       async execute(_id, input, _signal, _onUpdate, ctx) {
         const response = await workflow(input, ctx);
