@@ -32,27 +32,20 @@ export type ChildRecord = {
   outcome?: Outcome;
 };
 type StoredRecord = ChildRecord & { locator: { cwd: string; cliPath?: string } };
-// Top-level keys of a stored record. The restore boundary rejects anything
-// else, so an untrusted entry cannot inject fields into snapshots and replies.
-const STORED_RECORD_KEYS = [
-  "id",
-  "profile",
-  "parentSessionId",
-  "status",
-  "createdAt",
-  "updatedAt",
-  "restoration",
-  "outcome",
-  "locator",
-];
-const snapshot = (record: StoredRecord): ChildRecord => {
-  const { locator, restoration, outcome, ...rest } = record;
-  return {
-    ...rest,
-    restoration: { eligible: false, reason: restoration.reason },
-    ...(outcome ? { outcome: structuredClone(outcome) } : {}),
-  };
-};
+// Explicit projection: a restored record may carry additive keys written by a
+// newer version, and they must never flow into snapshots or replies. Only the
+// public ChildRecord fields (plus the derived restoration and outcome) are
+// copied, so the record contract cannot drift into public replies.
+const snapshot = (record: StoredRecord): ChildRecord => ({
+  id: record.id,
+  profile: record.profile,
+  parentSessionId: record.parentSessionId,
+  status: record.status,
+  createdAt: record.createdAt,
+  updatedAt: record.updatedAt,
+  restoration: { eligible: false, reason: record.restoration.reason },
+  ...(record.outcome ? { outcome: structuredClone(record.outcome) } : {}),
+});
 
 type RunEventBase = {
   version: 1;
@@ -101,10 +94,29 @@ type SessionStore = {
   getEntries(): Array<{ type?: string; customType?: string; data?: unknown }>;
   appendCustomEntry(customType: string, data?: unknown): string;
 };
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+// Validate the nested outcome at the restore boundary: a malformed terminal
+// result must not reach public records or replies. Error codes stay strings
+// here; enumerating RunErrorCode a second time would duplicate the union.
+const isOutcome = (value: unknown): value is Outcome => {
+  if (!isPlainObject(value)) return false;
+  if (value.kind !== "observed" && value.kind !== "uncertain") return false;
+  if (value.result !== undefined && typeof value.result !== "string") return false;
+  if (value.error === undefined) return true;
+  const error = value.error;
+  return (
+    isPlainObject(error) &&
+    typeof error.code === "string" &&
+    typeof error.message === "string" &&
+    (error.details === undefined || isPlainObject(error.details))
+  );
+};
+// Additive keys are tolerated so records written by a newer version stay
+// restorable; snapshot() projects them away before anything is exposed.
 const isChildRecord = (value: unknown): value is StoredRecord => {
   if (!value || typeof value !== "object") return false;
   const record = value as Partial<StoredRecord>;
-  if (Object.keys(record).some((key) => !STORED_RECORD_KEYS.includes(key))) return false;
   return (
     typeof record.id === "string" &&
     typeof record.profile === "string" &&
@@ -118,7 +130,8 @@ const isChildRecord = (value: unknown): value is StoredRecord => {
     Number.isFinite(Date.parse(record.updatedAt ?? "")) &&
     !!record.restoration &&
     record.restoration.eligible === false &&
-    typeof record.restoration.reason === "string"
+    typeof record.restoration.reason === "string" &&
+    (record.outcome === undefined || isOutcome(record.outcome))
   );
 };
 const isActive = ({ status }: ChildRecord) =>
@@ -253,7 +266,7 @@ export class RunService {
     };
     const controller = new AbortController();
     let sequence = 0;
-    const base = () => ({
+    const nextEventBase = () => ({
       version: 1 as const,
       id: record.id,
       parentSessionId: sessionId,
@@ -262,7 +275,7 @@ export class RunService {
     });
     const update = (phase: RunUpdate["phase"], text?: string, raw?: RawPiRpc) => {
       this.pi.events.emit("multiagent:v1:run:update", {
-        ...base(),
+        ...nextEventBase(),
         phase,
         ...(text ? { progress: text } : {}),
         ...(raw ? { raw } : {}),
@@ -320,7 +333,7 @@ export class RunService {
           };
         }
         this.pi.events.emit("multiagent:v1:run:terminal", {
-          ...base(),
+          ...nextEventBase(),
           phase: "terminal",
           status,
           ...(record.outcome?.result !== undefined ? { result: record.outcome.result } : {}),

@@ -195,7 +195,8 @@
   "comparisonCaveats": [
     "the comparison is one-sided: reference traces pin reference payloads while piEvidence pins Pi channel and outcome facts, not payload equivalence",
     "subagents:* and subagents:child:* interleaving is not pinned: the two streams come from separate emitters, so only intra-stream order is compared",
-    "lifecycle order is pinned within each reference trace and re-verified against the pinned implementation on every test run; no cross-implementation order comparison exists because Pi emits none of the reference channels"
+    "lifecycle order is pinned within each reference trace and re-verified against the pinned implementation on every test run; no cross-implementation order comparison exists because Pi emits none of the reference channels",
+    "child-lifecycle traces are captured by driving the reference publisher directly with runtime-shaped inputs: payloads are pinned, but cross-event scheduling is not, since the reference runtime can retain a settled child until a later sweep and the timing of events such as disposal relative to completion may differ in a live run"
   ],
   "piEvidence": {
     "success": { "status": "completed", "outcomeKind": "observed" },
@@ -536,6 +537,7 @@
       "timeout uses seconds on reference get_subagent_result and milliseconds on Pi get_subagent_result",
       "Pi maps the reference run_in_background option to foreground (run_in_background !== true)",
       "Pi caps the reference-shaped timeout at 3600 seconds (its wait limit); the reference accepts up to 2,147,483.647 seconds",
+      "Pi caps description at 1,024 characters in both spawn shapes; the reference schema accepts any length",
       "reference agent definitions and resume behavior are not provided by Pi profiles",
       "imports and service facade types are not drop-in compatible"
     ]

@@ -54,11 +54,27 @@ function observerFor(events) {
   });
 }
 
-// Drive one reference run through the observer: created, started, finished.
-function driveRun(observer, record, kind = "initial") {
+// Drive one initial reference run through the observer: created, started, finished.
+function driveInitialRun(observer, record) {
   observer.onSubagentCreated(record);
-  observer.onSubagentRunStarted(record, kind);
-  observer.onSubagentRunFinished(record, kind);
+  observer.onSubagentRunStarted(record, "initial");
+  observer.onSubagentRunFinished(record, "initial");
+}
+
+// Run a settings scenario against an isolated SettingsManager in a temp dir;
+// the restart capture and the settings channel trace both need this.
+async function withIsolatedSettings(events, run) {
+  const directory = await mkdtemp(path.join(tmpdir(), "settings-"));
+  try {
+    const manager = new SettingsManager({
+      emit: (channel, data) => events.push({ channel, data }),
+      cwd: directory,
+      agentDir: path.join(directory, "agent"),
+    });
+    await run(manager);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 function captureReferenceChildScenario(scenario) {
@@ -88,7 +104,7 @@ async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
   const record = makeRecord();
   switch (scenario) {
     case "success":
-      driveRun(observer, record);
+      driveInitialRun(observer, record);
       break;
     case "failure": {
       const failed = makeRecord({
@@ -97,12 +113,12 @@ async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
         error: "fixture failure",
         isTerminalError: () => true,
       });
-      driveRun(observer, failed);
+      driveInitialRun(observer, failed);
       break;
     }
     case "abort": {
       const stopped = makeRecord({ status: "stopped", result: undefined });
-      driveRun(observer, stopped);
+      driveInitialRun(observer, stopped);
       break;
     }
     case "steer": {
@@ -121,16 +137,7 @@ async function captureReferenceScenario(scenario, steerOutcome = "delivered") {
     case "restart": {
       // The reference extension loads settings at session start, emitting
       // subagents:settings_loaded before the lifecycle handler runs.
-      const directory = await mkdtemp(path.join(tmpdir(), "restart-"));
-      try {
-        new SettingsManager({
-          emit: (channel, data) => events.push({ channel, data }),
-          cwd: directory,
-          agentDir: path.join(directory, "agent"),
-        }).load();
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
+      await withIsolatedSettings(events, (manager) => manager.load());
       const lifecycle = new SessionLifecycleHandler(
         { setSessionContext: () => {}, clearSessionContext: () => {} },
         { clearCompleted: async () => {}, abortAll: () => {}, dispose: async () => {} },
@@ -166,18 +173,10 @@ async function captureChannelTrace(scenario) {
       });
       break;
     case "settings": {
-      const directory = await mkdtemp(path.join(tmpdir(), "settings-"));
-      try {
-        const manager = new SettingsManager({
-          emit: (channel, data) => events.push({ channel, data }),
-          cwd: directory,
-          agentDir: path.join(directory, "agent"),
-        });
+      await withIsolatedSettings(events, (manager) => {
         manager.load();
         manager.toggleMidRunUpdates();
-      } finally {
-        await rm(directory, { recursive: true, force: true });
-      }
+      });
       break;
     }
     case "steerBuffered": {
