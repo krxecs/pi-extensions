@@ -23,7 +23,11 @@ if (mode === "workflow-spawn-intent") {
   const rename = fs.rename;
   fs.rename = async (from, to) => {
     if (path.dirname(to) === workflowRoot && to.endsWith(".json")) {
-      const observation = JSON.parse(await fs.readFile(from, "utf8")).attempt.observation;
+      const journal = JSON.parse(await fs.readFile(from, "utf8"));
+      // Journals carry unified per-step attempts; legacy single-attempt journals normalize
+      // to the same lookup.
+      const attempts = journal.attempts ?? [journal.attempt];
+      const observation = attempts.at(-1)?.observation;
       if (observation?.kind === "observed") {
         await fs.writeFile(path.join(cwd, "observation-ready"), JSON.stringify(observation));
         return new Promise(() => {});

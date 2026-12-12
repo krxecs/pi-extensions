@@ -13,11 +13,15 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
+import { Value } from "typebox/value";
+import type { ChildCapacity } from "./capacity.js";
 import type { WorkflowRequest } from "./contract.js";
 import {
   DEFINITION_NAME,
   definitionSha256,
   MAX_INPUT_BYTES,
+  MAX_PLAN_STEPS,
   type PlanSteps,
   readDefinitionFile,
   resolveStepCwd,
@@ -31,7 +35,7 @@ import {
   type WorkflowStep,
 } from "./definitions.js";
 import { type PlannerConfig, planWithPlanner } from "./planner.js";
-import { RunFailure } from "./service.js";
+import { MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 import {
   defaultCliPath,
   type Outcome,
@@ -42,6 +46,7 @@ import {
 
 export type WorkflowAttemptState =
   | "pending"
+  | "waiting_for_capacity"
   | "running"
   | "succeeded_observed"
   | "failed_observed"
@@ -68,6 +73,29 @@ type DefinitionIdentity = {
   sha256: string;
   snapshot: SavedDefinition;
 };
+type WorkflowSettings = {
+  profile: string;
+  cwd: string;
+  cliPath: string;
+  customArguments: boolean;
+  environment: "configured" | "inherited";
+  allowConfirm: boolean;
+  timeoutMs: number;
+  abortGraceMs: number;
+  tools?: ToolPolicy;
+};
+type StepAttempt = {
+  id: string;
+  stepId: string;
+  state: WorkflowAttemptState;
+  /** Set when the child dispatch intent was persisted; absent while the step waits. */
+  intentAt?: string;
+  generation: number;
+  cancellationRequestedAt?: string;
+  observation?: Outcome;
+  /** Frozen at launch resolution; present on multi-step journals only. */
+  effectiveSettings?: WorkflowSettings;
+};
 type WorkflowJournal = {
   version: 1;
   id: string;
@@ -77,33 +105,32 @@ type WorkflowJournal = {
   plan: FrozenPlan;
   /** Additive from the saved-definition release; journals written before it stay readable. */
   definition?: DefinitionIdentity;
-  effectiveSettings: {
-    profile: string;
-    cwd: string;
-    cliPath: string;
-    customArguments: boolean;
-    environment: "configured" | "inherited";
-    allowConfirm: boolean;
-    timeoutMs: number;
-    abortGraceMs: number;
-    tools?: ToolPolicy;
-  };
-  attempt: {
-    id: string;
-    stepId: string;
-    state: WorkflowAttemptState;
-    intentAt: string;
-    generation: number;
-    cancellationRequestedAt?: string;
-    observation?: Outcome;
-  };
+  /** Run-level settings for single-step runs; multi-step journals carry per-attempt settings. */
+  effectiveSettings?: WorkflowSettings;
+  attempts: StepAttempt[];
+  /** Legacy single-attempt shape; readable by load() for migration, never written again. */
+  attempt?: StepAttempt;
   createdAt: string;
   updatedAt: string;
 };
 type Lease = { root: string; id: string; generation: number; pid: number };
+type ResolvedStep = {
+  profile: Profile;
+  environment: "configured" | "inherited";
+  settings: WorkflowSettings;
+  cwdRequest: string | undefined;
+  base: string;
+  profileBase: string;
+};
 type Active = {
   lease: Lease;
-  controller: AbortController;
+  /** One controller per step, created at launch; aborted by stop, halt, and shutdown. */
+  controllers: Map<string, AbortController>;
+  drivers: Map<string, Promise<void>>;
+  /** Committed-to-dispatch drivers: running steps plus shared-slot waiters. */
+  committed: number;
+  waiters: Set<() => void>;
+  resolved: Map<string, ResolvedStep>;
   journal: WorkflowJournal;
   tail: Promise<unknown>;
   done: Promise<void>;
@@ -125,6 +152,63 @@ const releaseFile = (lease: Lease) =>
   `${leaseFile(lease.root, lease.id, lease.generation)}.released`;
 const unfinished = (journal: WorkflowJournal) =>
   journal.state === "active" || journal.state === "stopping";
+// Strict journal baseline: every attempt record must carry a known state enum value.
+const ATTEMPT_STATES = new Set<WorkflowAttemptState>([
+  "pending",
+  "waiting_for_capacity",
+  "running",
+  "succeeded_observed",
+  "failed_observed",
+  "uncertain",
+  "cancellation_requested",
+  "cancelled_observed",
+]);
+const TERMINAL_STATES = new Set<WorkflowAttemptState>([
+  "succeeded_observed",
+  "failed_observed",
+  "uncertain",
+  "cancelled_observed",
+]);
+// Corrupted or foreign attempt records must fail as invalid journals instead of crashing
+// readers or surfacing unknown states in status.
+function isAttemptRecord(attempt: unknown): attempt is StepAttempt {
+  if (typeof attempt !== "object" || attempt === null) return false;
+  const record = attempt as Partial<StepAttempt>;
+  return (
+    typeof record.id === "string" &&
+    typeof record.stepId === "string" &&
+    ATTEMPT_STATES.has(record.state as WorkflowAttemptState)
+  );
+}
+const attemptFor = (journal: WorkflowJournal, stepId: string) =>
+  journal.attempts.find((attempt) => attempt.stepId === stepId);
+
+// Strict-JSON guard mirroring the RPC record validator: non-finite or precision-losing
+// numbers are not valid workflow data. JSON.stringify would silently rewrite them as null,
+// so they are rejected at validation instead of surfacing as altered verified results.
+function invalidJsonNumber(value: unknown): boolean {
+  if (typeof value === "number")
+    return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value));
+  if (Array.isArray(value)) return value.some(invalidJsonNumber);
+  if (value !== null && typeof value === "object")
+    return Object.values(value as Record<string, unknown>).some(invalidJsonNumber);
+  return false;
+}
+
+/** Strict-JSON parse shared by prerequisite and schema validation: malformed JSON and
+ * precision-losing numbers are rejected before the value is used. */
+const strictParseJson = (
+  raw: string,
+): { ok: true; value: unknown } | { ok: false; reason: "json" | "number" } => {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: "json" };
+  }
+  if (invalidJsonNumber(parsed)) return { ok: false, reason: "number" };
+  return { ok: true, value: parsed };
+};
 
 async function exists(file: string) {
   try {
@@ -219,7 +303,7 @@ async function release(lease: Lease) {
 
 async function persist(lease: Lease, journal: WorkflowJournal) {
   await assertLease(lease);
-  journal.attempt.generation = lease.generation;
+  for (const attempt of journal.attempts) attempt.generation = lease.generation;
   journal.updatedAt = now();
   const file = runFile(lease.root, lease.id);
   const temp = `${file}.${randomUUID()}.tmp`;
@@ -292,13 +376,25 @@ async function load(location: Location, id: string): Promise<WorkflowJournal> {
       const info = await file.stat();
       if (!info.isFile())
         throw new RunFailure("result_unavailable", "Workflow journal is not a file");
-      if (info.size > 2 * resultLimit)
+      if (info.size > (MAX_PLAN_STEPS + 2) * resultLimit)
         throw new RunFailure("result_invalid", "Workflow journal exceeds the byte limit");
       journal = JSON.parse(await file.readFile("utf8"));
     } finally {
       await file.close();
     }
-    if (journal.version !== 1 || journal.id !== id || !journal.attempt || !journal.origin)
+    // Legacy single-attempt journals are migrated in memory; new journals only write attempts.
+    if (journal.attempt !== undefined && journal.attempts === undefined)
+      journal.attempts = [journal.attempt];
+    delete journal.attempt;
+    if (
+      journal.version !== 1 ||
+      journal.id !== id ||
+      !Array.isArray(journal.attempts) ||
+      journal.attempts.length === 0 ||
+      !journal.origin
+    )
+      throw new RunFailure("result_unavailable", "Workflow journal is invalid");
+    if (!journal.attempts.every((attempt) => isAttemptRecord(attempt)))
       throw new RunFailure("result_unavailable", "Workflow journal is invalid");
     if (
       journal.scope !== location.scope ||
@@ -313,17 +409,42 @@ async function load(location: Location, id: string): Promise<WorkflowJournal> {
   }
 }
 
+// A dispatched attempt that lacks a terminal observation is uncertain evidence: the child
+// may have had effects. Never-dispatched steps (no intent) keep their honest pending state.
+const stranded = (attempt: StepAttempt) =>
+  attempt.intentAt !== undefined && !TERMINAL_STATES.has(attempt.state);
+
+function strandDispatched(journal: WorkflowJournal) {
+  for (const attempt of journal.attempts) {
+    if (!stranded(attempt)) continue;
+    attempt.state = "uncertain";
+    attempt.observation = {
+      kind: "uncertain",
+      error: { code: "transport_lost", message: "Controller lost after dispatch intent; no retry" },
+    };
+  }
+}
+
 function interrupt(journal: WorkflowJournal) {
   journal.state = "interrupted";
-  journal.attempt.state = "uncertain";
-  journal.attempt.observation = {
-    kind: "uncertain",
-    error: { code: "transport_lost", message: "Controller lost after dispatch intent; no retry" },
-  };
+  strandDispatched(journal);
+}
+
+// Shared cancellation transitions for stop and halt: running children get cancellation
+// requests; never-dispatched capacity waits revert to pending so completion cannot
+// deadlock on a cancellation that has no child to settle it.
+function cancelCommitted(journal: WorkflowJournal) {
+  for (const attempt of journal.attempts) {
+    if (attempt.state === "running") {
+      attempt.state = "cancellation_requested";
+      attempt.cancellationRequestedAt ??= now();
+    } else if (attempt.state === "waiting_for_capacity") {
+      attempt.state = "pending";
+    }
+  }
 }
 
 function statusOf(journal: WorkflowJournal) {
-  const { result: _result, ...provenance } = journal.attempt.observation ?? {};
   return {
     id: journal.id,
     scope: journal.scope,
@@ -339,15 +460,21 @@ function statusOf(journal: WorkflowJournal) {
           },
         }
       : {}),
-    effectiveSettings: journal.effectiveSettings,
-    steps: [
-      {
-        id: journal.attempt.stepId,
-        attemptId: journal.attempt.id,
-        state: journal.attempt.state,
-        ...(journal.attempt.observation ? { provenance } : {}),
-      },
-    ],
+    ...(journal.effectiveSettings !== undefined
+      ? { effectiveSettings: journal.effectiveSettings }
+      : {}),
+    steps: journal.attempts.map((attempt) => {
+      const { result: _result, ...provenance } = attempt.observation ?? {};
+      return {
+        id: attempt.stepId,
+        attemptId: attempt.id,
+        state: attempt.state,
+        ...(attempt.observation ? { provenance } : {}),
+        ...(attempt.effectiveSettings !== undefined
+          ? { effectiveSettings: attempt.effectiveSettings }
+          : {}),
+      };
+    }),
   };
 }
 
@@ -362,10 +489,18 @@ export class WorkflowService {
   private closing = false;
   private planning = 0;
   private planningControllers = new Set<AbortController>();
+  /** Reservations held through planning until the run is registered as active. */
+  private launching = 0;
   constructor(
     private profiles: Record<string, Profile>,
     private abortGraceMs: number,
-    private planner?: PlannerConfig,
+    private planner: PlannerConfig | undefined,
+    private capacity: ChildCapacity,
+    private capacityWaitMs: number,
+    /** Parallel plan steps per run; validated by the host before construction. */
+    private parallelSteps: number,
+    /** Concurrent workflow runs per service; validated by the host before construction. */
+    private activeRuns: number,
   ) {}
 
   private scopes(ctx: ExtensionContext): Scope[] {
@@ -386,8 +521,14 @@ export class WorkflowService {
         const id = file.slice(0, -5);
         if (!file.endsWith(".json") || !uuid.test(id)) continue;
         try {
-          if (!unfinished(await load(location, id))) continue;
-          await this.interruptOrStop(location, id);
+          if (unfinished(await load(location, id))) {
+            await this.interruptOrStop(location, id);
+            continue;
+          }
+          // A terminal journal can still carry stranded evidence: a controller that died
+          // between writing the run state and the sibling settle leaves dispatched
+          // attempts without observations. Normalize them to uncertain on startup.
+          await this.strandOrphans(location, id);
         } catch {
           // Recovery of one journal must not block startup or the remaining runs.
         }
@@ -404,6 +545,22 @@ export class WorkflowService {
         await persist(lease, journal);
       }
       return journal;
+    } finally {
+      await release(lease);
+    }
+  }
+
+  private async strandOrphans(location: Location, id: string) {
+    const journal = await load(location, id);
+    if (!journal.attempts.some(stranded)) return;
+    const lease = await acquire(location.root, id);
+    try {
+      const current = await load(location, id);
+      if (current.attempts.some(stranded)) {
+        strandDispatched(current);
+        await persist(lease, current);
+      }
+      return current;
     } finally {
       await release(lease);
     }
@@ -436,169 +593,174 @@ export class WorkflowService {
     const inputs = source.inputs;
     if (Buffer.byteLength(JSON.stringify(inputs)) > MAX_INPUT_BYTES)
       throw new RunFailure("invalid_request", "Workflow inputs exceed the size limit");
-    let definition: SavedDefinition | undefined;
-    let definitionBytes: Buffer | undefined;
-    let inputSchema: Record<string, unknown>;
-    let steps: PlanSteps;
-    if (source.kind === "saved") {
-      if (!DEFINITION_NAME.test(source.name))
-        throw new RunFailure("invalid_request", "Invalid workflow definition name");
-      // Name lookup prefers the project's own definition and falls back to user storage for
-      // project scope only; user-scope launches read user storage alone. A definition that
-      // exists but is malformed rejects the launch instead of falling back.
-      const candidates: { scope: WorkflowScope; location: Location }[] = [];
-      if (scope === "project")
-        candidates.push({
-          scope: "project",
-          location: await storage(ctx, "project", false, ["definitions"]),
-        });
-      candidates.push({
-        scope: "user",
-        location: await storage(ctx, "user", false, ["definitions"]),
-      });
-      let found: { definition: SavedDefinition; bytes: Buffer } | undefined;
-      for (const candidate of candidates) {
-        const file = path.join(candidate.location.root, `${source.name}.json`);
-        if (!(await exists(file))) continue;
-        const { bytes, value } = await readDefinitionFile(file);
-        found = {
-          bytes,
-          definition: validateDefinition(value, source.name, candidate.scope, this.profiles),
-        };
-        break;
-      }
-      if (!found) throw new RunFailure("invalid_request", "Unknown workflow definition");
-      definition = found.definition;
-      definitionBytes = found.bytes;
-      inputSchema = definition.inputSchema;
-      validateInputs(inputs, inputSchema);
-      if (definition.source.kind === "instructions") {
-        // Saved instructions skip the predeclared plan and go through the bounded planner.
-        steps = await this.plan(definition.source.instructions, inputs, ctx, scope, signal);
-      } else {
-        steps = definition.source.plan.steps;
-      }
-    } else {
-      inputSchema = {};
-      steps = await this.plan(source.instructions, inputs, ctx, scope, signal);
-    }
-    if (steps.length > 1)
-      throw new RunFailure(
-        "unsupported_capability",
-        "Dependent-step execution is not supported in this release",
-      );
-    const step = steps[0];
-    const configured = this.profiles[step.profile];
-    if (!configured) throw new RunFailure("invalid_request", "Unavailable workflow profile");
-    const profile = {
-      ...configured,
-      args: [...(configured.args ?? [])],
-      env: { ...(configured.env ?? process.env) },
-    };
-    const environment = configured.env ? "configured" : "inherited";
-    const location = await storage(ctx, scope, true);
-    const base = scope === "project" ? location.originCwd : await realpath(ctx.cwd);
-    const profileBase = await realpath(configured.cwd);
-    // Deny wins: denies union across the run and step layers, the most specific explicit
-    // allowlist wins, and the effective allowlist subtracts the deny union. This is
-    // declarative policy, not an OS sandbox.
-    const effectiveTools = resolveToolPolicy(runTools, step.settings?.tools);
-    const cwdRequest = step.settings?.cwd ?? runSettings?.cwd;
-    profile.cliPath = path.resolve(profileBase, profile.cliPath ?? defaultCliPath);
-    profile.cwd = await resolveStepCwd(cwdRequest, base, profileBase);
-    const id = randomUUID();
-    const lease = await acquire(location.root, id);
-    const stamp = now();
-    const journal: WorkflowJournal = {
-      version: 1,
-      id,
-      scope,
-      origin: { sessionId, cwd: location.originCwd },
-      state: "active",
-      plan: {
-        version: 1,
-        scope,
-        inputs: structuredClone(inputs),
-        inputSchema,
-        steps,
-      },
-      ...(definition !== undefined && definitionBytes !== undefined
-        ? {
-            definition: {
-              name: definition.name,
-              scope: definition.scope,
-              sha256: definitionSha256(definitionBytes),
-              snapshot: definition,
-            },
-          }
-        : {}),
-      effectiveSettings: {
-        profile: step.profile,
-        cwd: profile.cwd,
-        cliPath: profile.cliPath,
-        customArguments: profile.args.length > 0,
-        environment,
-        allowConfirm: profile.allowConfirm === true,
-        timeoutMs: deadlineMs,
-        abortGraceMs: this.abortGraceMs,
-        ...(effectiveTools !== undefined ? { tools: effectiveTools } : {}),
-      },
-      attempt: {
-        id: randomUUID(),
-        stepId: step.id,
-        state: "running",
-        intentAt: stamp,
-        generation: lease.generation,
-      },
-      createdAt: stamp,
-      updatedAt: stamp,
-    };
+    // Fail fast on the active-run cap before definition lookup or planning work. The check
+    // and the reservation are synchronous, so concurrent launches cannot double-book.
+    if (this.active.size + this.launching >= this.activeRuns)
+      throw new RunFailure("capacity_exceeded", "Workflow runs are at capacity");
+    this.launching++;
     try {
-      await persist(lease, journal);
-      await assertLease(lease);
-      if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
-      // Final policy fence: revalidate the workspace immediately before dispatch so a
-      // workspace swapped in after validation cannot receive the child.
-      const dispatchWorkspace = await resolveStepCwd(cwdRequest, base, profileBase);
-      if (dispatchWorkspace !== profile.cwd || !Object.hasOwn(this.profiles, step.profile)) {
-        journal.state = "failed";
-        journal.attempt.state = "failed_observed";
-        journal.attempt.observation = {
-          kind: "observed",
-          error: {
-            code: "unauthorized",
-            message: "Workflow workspace policy changed before dispatch",
-          },
-        };
-        await persist(lease, journal);
-        throw new RunFailure("unauthorized", "Workflow workspace policy changed before dispatch");
+      let definition: SavedDefinition | undefined;
+      let definitionBytes: Buffer | undefined;
+      let inputSchema: Record<string, unknown>;
+      let steps: PlanSteps;
+      if (source.kind === "saved") {
+        if (!DEFINITION_NAME.test(source.name))
+          throw new RunFailure("invalid_request", "Invalid workflow definition name");
+        // Name lookup prefers the project's own definition and falls back to user storage for
+        // project scope only; user-scope launches read user storage alone. A definition that
+        // exists but is malformed rejects the launch instead of falling back.
+        const candidates: { scope: WorkflowScope; location: Location }[] = [];
+        if (scope === "project")
+          candidates.push({
+            scope: "project",
+            location: await storage(ctx, "project", false, ["definitions"]),
+          });
+        candidates.push({
+          scope: "user",
+          location: await storage(ctx, "user", false, ["definitions"]),
+        });
+        let found: { definition: SavedDefinition; bytes: Buffer } | undefined;
+        for (const candidate of candidates) {
+          const file = path.join(candidate.location.root, `${source.name}.json`);
+          if (!(await exists(file))) continue;
+          const { bytes, value } = await readDefinitionFile(file);
+          found = {
+            bytes,
+            definition: validateDefinition(value, source.name, candidate.scope, this.profiles),
+          };
+          break;
+        }
+        if (!found) throw new RunFailure("invalid_request", "Unknown workflow definition");
+        definition = found.definition;
+        definitionBytes = found.bytes;
+        inputSchema = definition.inputSchema;
+        validateInputs(inputs, inputSchema);
+        if (definition.source.kind === "instructions") {
+          // Saved instructions skip the predeclared plan and go through the bounded planner.
+          steps = await this.plan(definition.source.instructions, inputs, ctx, scope, signal);
+        } else {
+          steps = definition.source.plan.steps;
+        }
+      } else {
+        inputSchema = {};
+        steps = await this.plan(source.instructions, inputs, ctx, scope, signal);
       }
-    } catch (error) {
-      await release(lease);
-      throw error;
+      // Resolve every step's profile, workspace, and tool policy before any workflow state
+      // exists: a per-step policy failure rejects the launch before journal creation.
+      const base =
+        scope === "project" ? await canonicalProjectRoot(ctx.cwd) : await realpath(ctx.cwd);
+      const resolved = new Map<string, ResolvedStep>();
+      for (const step of steps) {
+        const configured = this.profiles[step.profile];
+        if (!configured) throw new RunFailure("invalid_request", "Unavailable workflow profile");
+        const profile = {
+          ...configured,
+          args: [...(configured.args ?? [])],
+          env: { ...(configured.env ?? process.env) },
+        };
+        const environment = configured.env ? "configured" : "inherited";
+        // Deny wins: denies union across the run and step layers, the most specific explicit
+        // allowlist wins, and the effective allowlist subtracts the deny union. This is
+        // declarative policy, not an OS sandbox.
+        const effectiveTools = resolveToolPolicy(runTools, step.settings?.tools);
+        const cwdRequest = step.settings?.cwd ?? runSettings?.cwd;
+        const profileBase = await realpath(configured.cwd);
+        profile.cliPath = path.resolve(profileBase, profile.cliPath ?? defaultCliPath);
+        profile.cwd = await resolveStepCwd(cwdRequest, base, profileBase);
+        resolved.set(step.id, {
+          profile,
+          environment,
+          settings: {
+            profile: step.profile,
+            cwd: profile.cwd,
+            cliPath: profile.cliPath,
+            customArguments: profile.args.length > 0,
+            environment,
+            allowConfirm: profile.allowConfirm === true,
+            timeoutMs: deadlineMs,
+            abortGraceMs: this.abortGraceMs,
+            ...(effectiveTools !== undefined ? { tools: effectiveTools } : {}),
+          },
+          cwdRequest,
+          base,
+          profileBase,
+        });
+      }
+      const location = await storage(ctx, scope, true);
+      const id = randomUUID();
+      const lease = await acquire(location.root, id);
+      const stamp = now();
+      const singleStepSettings =
+        steps.length === 1 ? resolved.get(steps[0].id)?.settings : undefined;
+      const journal: WorkflowJournal = {
+        version: 1,
+        id,
+        scope,
+        origin: { sessionId, cwd: location.originCwd },
+        state: "active",
+        plan: {
+          version: 1,
+          scope,
+          inputs: structuredClone(inputs),
+          inputSchema,
+          steps,
+        },
+        ...(definition !== undefined && definitionBytes !== undefined
+          ? {
+              definition: {
+                name: definition.name,
+                scope: definition.scope,
+                sha256: definitionSha256(definitionBytes),
+                snapshot: definition,
+              },
+            }
+          : {}),
+        // Single-step journals keep the run-level settings shape; multi-step journals carry
+        // per-attempt settings frozen at this resolution instead.
+        ...(singleStepSettings !== undefined ? { effectiveSettings: singleStepSettings } : {}),
+        attempts: steps.map((step) => ({
+          id: randomUUID(),
+          stepId: step.id,
+          state: "pending" as const,
+          // Multi-step attempts carry their settings frozen at launch resolution, so
+          // pending steps also report effective settings before dispatch.
+          ...(singleStepSettings === undefined
+            ? { effectiveSettings: resolved.get(step.id)?.settings }
+            : {}),
+          generation: lease.generation,
+        })),
+        createdAt: stamp,
+        updatedAt: stamp,
+      };
+      try {
+        await persist(lease, journal);
+        await assertLease(lease);
+        if (this.closing)
+          throw new RunFailure("invalid_state", "Workflow service is shutting down");
+      } catch (error) {
+        await release(lease);
+        throw error;
+      }
+      const active: Active = {
+        lease,
+        controllers: new Map(steps.map((step) => [step.id, new AbortController()])),
+        drivers: new Map(),
+        committed: 0,
+        waiters: new Set(),
+        resolved,
+        journal,
+        tail: Promise.resolve(),
+        done: Promise.resolve(),
+      };
+      this.active.set(id, active);
+      active.done = this.execute(active);
+      void active.done.catch(() => {});
+      return { id, scope, planStatus: "ready" as const, state: journal.state };
+    } finally {
+      // The reservation is held only until active.set; there is no await between the
+      // registration and this decrement, so the run is counted exactly once either way.
+      this.launching--;
     }
-    const controller = new AbortController();
-    const running = runChild(
-      profile,
-      step.prompt,
-      deadlineMs,
-      controller.signal,
-      () => {},
-      undefined,
-      this.abortGraceMs,
-      resultLimit,
-    );
-    const active: Active = {
-      controller,
-      journal,
-      lease,
-      tail: Promise.resolve(),
-      done: Promise.resolve(),
-    };
-    this.active.set(id, active);
-    active.done = this.observe(active, running);
-    void active.done.catch(() => {});
-    return { id, scope, planStatus: "ready" as const, state: journal.state };
   }
 
   private async plan(
@@ -645,49 +807,475 @@ export class WorkflowService {
     }
   }
 
-  private async observe(active: Active, running: ReturnType<typeof runChild>) {
-    const outcome = await running.catch(() => ({
-      kind: "uncertain" as const,
-      error: { code: "transport_lost" as const, message: "Could not observe the child outcome" },
-      result: undefined,
-    }));
-    await serialize(active, async () => {
-      try {
-        const journal = structuredClone(active.journal);
-        journal.attempt.observation = outcome;
-        if (journal.state === "stopping" && outcome.error?.code === "invalid_state") {
-          journal.attempt.state = outcome.kind === "uncertain" ? "uncertain" : "cancelled_observed";
-          journal.state = "stopped";
-        } else if (outcome.kind === "uncertain") {
-          journal.attempt.state = "uncertain";
-          journal.state = "interrupted";
-        } else if (outcome.result !== undefined && !outcome.error) {
-          journal.attempt.state = "succeeded_observed";
-          journal.state = "completed";
-        } else {
-          journal.attempt.state = "failed_observed";
-          journal.state = "failed";
-        }
-        await persist(active.lease, journal);
-        active.journal = journal;
-      } finally {
-        active.finished = true;
-        this.active.delete(active.journal.id);
-        await release(active.lease);
+  private async execute(active: Active) {
+    try {
+      // Register every driver before any driver body starts: plan steps are author order,
+      // not topological, and a dependent must find its dependency's driver promise.
+      for (const step of active.journal.plan.steps) {
+        active.drivers.set(
+          step.id,
+          Promise.resolve().then(() => this.driveStep(active, step)),
+        );
       }
+      await Promise.all([...active.drivers.values()]);
+      // stopping maps to stopped even with never-dispatched pending leftovers; those steps
+      // stay honestly pending instead of receiving fabricated observations. An attempt that
+      // ended uncertain keeps that evidence even though the run reports the stop.
+      await serialize(active, async () => {
+        if (active.journal.state === "stopping") active.journal.state = "stopped";
+        await persist(active.lease, active.journal);
+      });
+    } catch {
+      // A fenced journal must not leak the active-run reservation or reject stop().
+    } finally {
+      active.finished = true;
+      this.active.delete(active.journal.id);
+      try {
+        await release(active.lease);
+      } catch {
+        // The lease is already fenced or released; there is nothing left to clean up.
+      }
+    }
+  }
+
+  private async driveStep(active: Active, step: WorkflowStep) {
+    const controller = active.controllers.get(step.id);
+    if (!controller) return;
+    try {
+      // Dependencies must have succeeded while the run is still active; otherwise the
+      // dependent never dispatches and its attempt stays honestly pending.
+      for (const dep of step.dependsOn) {
+        const dependency = active.drivers.get(dep);
+        if (dependency) await dependency;
+        if (attemptFor(active.journal, dep)?.state !== "succeeded_observed") return;
+        if (active.journal.state !== "active") return;
+      }
+      const acquired = await this.acquireCapacity(active, step, controller);
+      if (acquired !== "acquired") return;
+      try {
+        let prompt: string;
+        try {
+          prompt = this.materializePrompt(active, step);
+        } catch (error) {
+          await this.failStep(active, step, error);
+          return;
+        }
+        const resolved = active.resolved.get(step.id);
+        if (!resolved) return;
+        // The dispatch intent is persisted before the child spawns so a crash after this
+        // point leaves uncertain evidence instead of a silently missing step. A stop or halt
+        // landing during materialization prevents the dispatch entirely.
+        const dispatched = await serialize(active, async () => {
+          if (active.journal.state !== "active") return false;
+          const current = attemptFor(active.journal, step.id);
+          if (!current || (current.state !== "pending" && current.state !== "waiting_for_capacity"))
+            return false;
+          current.state = "running";
+          current.intentAt = now();
+          await persist(active.lease, active.journal);
+          return true;
+        });
+        if (!dispatched) return;
+        // Final policy fence: revalidate the workspace immediately before dispatch so a
+        // workspace swapped in after validation cannot receive the child.
+        let dispatchWorkspace: string;
+        try {
+          dispatchWorkspace = await resolveStepCwd(
+            resolved.cwdRequest,
+            resolved.base,
+            resolved.profileBase,
+          );
+        } catch (error) {
+          await this.failStep(active, step, error);
+          return;
+        }
+        if (
+          dispatchWorkspace !== resolved.settings.cwd ||
+          !Object.hasOwn(this.profiles, step.profile)
+        ) {
+          await this.failStep(
+            active,
+            step,
+            new RunFailure("unauthorized", "Workflow workspace policy changed before dispatch"),
+          );
+          return;
+        }
+        // A stop or halt landing during the fence recheck must not spawn a child for a
+        // run already being torn down. The intent is recorded but no child exists, so
+        // the step settles as cancelled without fabricating an outcome.
+        if (controller.signal.aborted || active.journal.state !== "active") {
+          await serialize(active, async () => {
+            const current = attemptFor(active.journal, step.id);
+            if (
+              current &&
+              (current.state === "running" || current.state === "cancellation_requested")
+            ) {
+              current.state = "cancelled_observed";
+              current.observation = { kind: "observed" };
+              await persist(active.lease, active.journal);
+            }
+          }).catch(() => {});
+          return;
+        }
+        // The lease fence covers dispatch as well as writes: a takeover landing after the
+        // intent write must still stop this controller from spawning a child. The journal
+        // is owned elsewhere and cannot be written, so nothing is recorded locally; the
+        // takeover controller normalizes the stranded intent to uncertain.
+        try {
+          await assertLease(active.lease);
+        } catch {
+          this.halt(active);
+          return;
+        }
+        const outcome = await runChild(
+          resolved.profile,
+          prompt,
+          deadlineMs,
+          controller.signal,
+          () => {},
+          undefined,
+          this.abortGraceMs,
+          resultLimit,
+        ).catch(
+          (): Outcome => ({
+            kind: "uncertain",
+            error: { code: "transport_lost", message: "Could not observe the child outcome" },
+            result: undefined,
+          }),
+        );
+        await this.settle(active, step, outcome);
+      } finally {
+        // Release capacity only after the outcome is settled so wake-ups see honest state.
+        this.capacity.release();
+        active.committed--;
+        this.notifyWake(active);
+      }
+    } catch (error) {
+      // A driver must never reject; unexpected failures settle as internal errors.
+      await this.failStep(active, step, error);
+    }
+  }
+
+  /**
+   * Reserves capacity for one step, first against the per-run parallel cap and then
+   * against the shared child pool. Phase A is an ordering wait (it ends when a sibling
+   * settles), so like a dependency wait it is unbounded and the attempt stays pending.
+   * Phase B is resource contention: bounded by capacityWaitMs, expiry fails the step
+   * with capacity_wait_expired. Returns "acquired" only after both phases pass.
+   */
+  private async acquireCapacity(
+    active: Active,
+    step: WorkflowStep,
+    controller: AbortController,
+  ): Promise<"acquired" | "expired" | "halted"> {
+    for (;;) {
+      if (active.journal.state !== "active") return "halted";
+      if (controller.signal.aborted) return "halted";
+      if (active.committed < this.parallelSteps) break;
+      await this.parkForWake(active, controller);
+    }
+    // Committed once between phases; no await between the check and the increment, so a
+    // concurrent settle cannot over-commit the run cap.
+    active.committed++;
+    // Phase B: the shared child pool, bounded by capacityWaitMs with one absolute
+    // deadline. The deadline is monotonic so wall-clock adjustments cannot extend or
+    // shorten the bound.
+    const deadline = performance.now() + this.capacityWaitMs;
+    for (;;) {
+      // Check the run state before anything else: a halt-woken waiter must not steal a
+      // slot for an already-failed run. Past the deadline the bounded wait is over and
+      // no further acquisition is attempted — a late release cannot extend it.
+      if (active.journal.state !== "active") return "halted";
+      if (performance.now() >= deadline) {
+        active.committed--;
+        this.notifyWake(active);
+        await this.expireCapacityWait(active, step);
+        return "expired";
+      }
+      if (this.capacity.tryAcquire()) return "acquired";
+      const raced = await this.parkCapacity(active, step, deadline);
+      if (raced === "acquired") return "acquired";
+      if (raced === "halted") return "halted";
+    }
+  }
+
+  /**
+   * One bounded wait cycle for a shared child slot. Persists waiting_for_capacity once
+   * per park cycle (re-parks skip the write so journal churn stays bounded), then races
+   * pool releases, scheduler wakes, the deadline, and step aborts. A wake only reports
+   * that a release may have happened; the caller loop's deadline-checked acquire is the
+   * sole acquisition point, so a slot is never taken by a callback nobody tracks. Capacity
+   * is rechecked right before parking, so a release landing during the journal-write await
+   * is picked up instead of sleeping until the deadline.
+   */
+  private async parkCapacity(
+    active: Active,
+    step: WorkflowStep,
+    deadline: number,
+  ): Promise<"acquired" | "waited" | "halted"> {
+    if (
+      active.journal.state === "active" &&
+      attemptFor(active.journal, step.id)?.state === "pending"
+    ) {
+      await serialize(active, async () => {
+        if (active.journal.state !== "active") return;
+        const current = attemptFor(active.journal, step.id);
+        if (!current || current.state !== "pending") return;
+        current.state = "waiting_for_capacity";
+        await persist(active.lease, active.journal);
+      }).catch(() => {
+        // A fenced journal is being taken over; the rechecks below exit the park.
+      });
+    }
+    if (active.journal.state !== "active") return "halted";
+    if (attemptFor(active.journal, step.id)?.state !== "waiting_for_capacity") return "halted";
+    const controller = active.controllers.get(step.id);
+    if (!controller || controller.signal.aborted) return "halted";
+    // Recheck capacity right before parking: a release that landed during the journal
+    // write above must not be missed until the next release. The deadline still binds:
+    // a late release cannot extend an expired bounded wait.
+    if (performance.now() < deadline && this.capacity.tryAcquire()) return "acquired";
+    const cleanup: (() => void)[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const raced = await Promise.race([
+        new Promise<"waited">((resolve) => {
+          const registration = this.capacity.onChange();
+          cleanup.push(registration.stop);
+          // The wake only reports a release; the caller loop takes the slot under its
+          // deadline check, so a lost race can never strand a phantom acquisition.
+          void registration.promise.then(() => resolve("waited"));
+        }),
+        new Promise<"waited">((resolve) => {
+          const wake = () => resolve("waited");
+          active.waiters.add(wake);
+          cleanup.push(() => {
+            active.waiters.delete(wake);
+          });
+        }),
+        new Promise<"halted">((resolve) => {
+          const onAbort = () => resolve("halted");
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+          cleanup.push(() => controller.signal.removeEventListener("abort", onAbort));
+        }),
+        new Promise<"waited">((resolve) => {
+          // The timer only reports the deadline; the caller rechecks state, deadline, and
+          // capacity, so no acquisition can land after the bound.
+          timer = setTimeout(() => resolve("waited"), Math.max(0, deadline - performance.now()));
+        }),
+      ]);
+      if (active.journal.state !== "active") {
+        // A wake that lands as the run stops must not be mistaken for capacity opening.
+        return "halted";
+      }
+      return raced;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      for (const undo of cleanup) undo();
+    }
+  }
+
+  /** Waits for the next scheduler wake or step abort; the caller rechecks everything. */
+  private parkForWake(active: Active, controller: AbortController): Promise<void> {
+    return new Promise((resolve) => {
+      const finish = () => {
+        active.waiters.delete(wake);
+        controller.signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const wake = () => finish();
+      const onAbort = () => finish();
+      active.waiters.add(wake);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
     });
+  }
+
+  private async expireCapacityWait(active: Active, step: WorkflowStep) {
+    await serialize(active, async () => {
+      if (active.journal.state !== "active") return;
+      const attempt = attemptFor(active.journal, step.id);
+      if (!attempt || attempt.state !== "waiting_for_capacity") return;
+      attempt.state = "failed_observed";
+      attempt.observation = {
+        kind: "observed",
+        error: {
+          code: "capacity_wait_expired",
+          message: "Workflow step waited too long for child capacity",
+        },
+      };
+      active.journal.state = "failed";
+      this.halt(active);
+      await persist(active.lease, active.journal);
+    }).catch(() => {});
+  }
+
+  private materializePrompt(active: Active, step: WorkflowStep) {
+    if (step.resultRefs === undefined || step.resultRefs.length === 0) return step.prompt;
+    // References keep declaration order and every reference materializes an entry, so
+    // several references may target one dependency (for example distinct keys). Entries
+    // are a bounded array, never a lookup table, so no reference can overwrite another.
+    const entries: { stepId: string; provenance: "observed"; value: unknown }[] = [];
+    for (const ref of step.resultRefs) {
+      const dependency = attemptFor(active.journal, ref.stepId);
+      const raw =
+        dependency?.state === "succeeded_observed" ? dependency.observation?.result : undefined;
+      if (raw === undefined)
+        throw new RunFailure("result_invalid", "Verified prerequisite result is unavailable");
+      const depStep = active.journal.plan.steps.find((candidate) => candidate.id === ref.stepId);
+      let value: unknown;
+      if (ref.key !== undefined) {
+        // A keyed reference JSON-parses the dependency result even without an outputSchema.
+        const parsed = this.parsePrerequisite(raw);
+        if (typeof parsed !== "object" || parsed === null || !Object.hasOwn(parsed, ref.key))
+          throw new RunFailure(
+            "result_invalid",
+            "Verified prerequisite result is missing the referenced key",
+          );
+        value = (parsed as Record<string, unknown>)[ref.key];
+      } else if (depStep?.outputSchema !== undefined) {
+        // A schema-declaring dependency was JSON-validated at completion, so its raw result
+        // is the serialized JSON value.
+        value = this.parsePrerequisite(raw);
+      } else {
+        value = raw;
+      }
+      entries.push({ stepId: ref.stepId, provenance: "observed", value });
+    }
+    const prompt = `${step.prompt}\n\nVerified prerequisite results (JSON):\n${JSON.stringify(entries)}`;
+    if (prompt.length > MAX_TEXT_LENGTH)
+      throw new RunFailure("result_invalid", "Materialized workflow prompt exceeds the text limit");
+    return prompt;
+  }
+
+  /** Parses a verified prerequisite result under strict-JSON rules. */
+  private parsePrerequisite(raw: string) {
+    const parsed = strictParseJson(raw);
+    if (!parsed.ok)
+      throw new RunFailure(
+        "result_invalid",
+        parsed.reason === "json"
+          ? "Verified prerequisite result is not valid JSON"
+          : "Verified prerequisite result contains an invalid JSON number",
+      );
+    return parsed.value;
+  }
+
+  private schemaViolation(step: WorkflowStep, raw: string) {
+    if (step.outputSchema === undefined) return undefined;
+    const parsed = strictParseJson(raw);
+    if (!parsed.ok)
+      return parsed.reason === "json"
+        ? "Workflow step result is not valid JSON"
+        : "Workflow step result contains an invalid JSON number";
+    if (!Value.Check(step.outputSchema as TSchema, parsed.value))
+      return "Workflow step result does not match the declared output schema";
+    return undefined;
+  }
+
+  private async settle(active: Active, step: WorkflowStep, outcome: Outcome) {
+    await serialize(active, async () => {
+      const attempt = attemptFor(active.journal, step.id);
+      if (!attempt) return;
+      if (
+        attempt.cancellationRequestedAt !== undefined &&
+        outcome.error?.code === "invalid_state"
+      ) {
+        // Cancellation was requested (stop or a sibling halt) and the transport confirms the
+        // child stopped; an uncertain outcome keeps that evidence.
+        attempt.state = outcome.kind === "uncertain" ? "uncertain" : "cancelled_observed";
+        attempt.observation = outcome;
+      } else if (outcome.kind === "uncertain") {
+        attempt.state = "uncertain";
+        attempt.observation = outcome;
+        if (active.journal.state === "active") {
+          active.journal.state = "interrupted";
+          this.halt(active);
+        }
+      } else if (outcome.result !== undefined && !outcome.error) {
+        const violation = this.schemaViolation(step, outcome.result);
+        if (violation !== undefined) {
+          // Keep the raw result as honest evidence next to the schema error.
+          attempt.state = "failed_observed";
+          attempt.observation = {
+            kind: "observed",
+            result: outcome.result,
+            error: { code: "result_invalid", message: violation },
+          };
+          if (active.journal.state === "active") {
+            active.journal.state = "failed";
+            this.halt(active);
+          }
+        } else {
+          attempt.state = "succeeded_observed";
+          attempt.observation = outcome;
+          if (
+            active.journal.state === "active" &&
+            active.journal.attempts.every((item) => item.state === "succeeded_observed")
+          )
+            active.journal.state = "completed";
+        }
+      } else {
+        attempt.state = "failed_observed";
+        attempt.observation = outcome;
+        if (active.journal.state === "active") {
+          active.journal.state = "failed";
+          this.halt(active);
+        }
+      }
+      await persist(active.lease, active.journal);
+    }).catch(() => {});
+  }
+
+  private async failStep(active: Active, step: WorkflowStep, error: unknown) {
+    const failure =
+      error instanceof RunFailure
+        ? {
+            code: error.code,
+            message: error.message,
+            ...(error.details !== undefined ? { details: error.details } : {}),
+          }
+        : { code: "internal_error" as const, message: "Workflow step could not be dispatched" };
+    await serialize(active, async () => {
+      // Only the first failure while the run is active settles; concurrent failures leave
+      // the other attempt honestly pending.
+      if (active.journal.state !== "active") return;
+      const attempt = attemptFor(active.journal, step.id);
+      if (
+        !attempt ||
+        TERMINAL_STATES.has(attempt.state) ||
+        attempt.state === "cancellation_requested"
+      )
+        return;
+      attempt.state = "failed_observed";
+      attempt.observation = { kind: "observed", error: failure };
+      active.journal.state = "failed";
+      this.halt(active);
+      await persist(active.lease, active.journal);
+    }).catch(() => {});
+  }
+
+  private halt(active: Active) {
+    // Runs inside the failing settle's serialized mutation: one persist writes the settling
+    // attempt plus every sibling mutation together.
+    cancelCommitted(active.journal);
+    for (const controller of active.controllers.values()) controller.abort();
+    this.notifyWake(active);
+  }
+
+  private notifyWake(active: Active) {
+    for (const wake of [...active.waiters]) wake();
   }
 
   private async stop(active: Active) {
     await serialize(active, async () => {
       if (active.finished || active.journal.state !== "active") return;
-      const journal = structuredClone(active.journal);
-      journal.state = "stopping";
-      journal.attempt.state = "cancellation_requested";
-      journal.attempt.cancellationRequestedAt = now();
-      await persist(active.lease, journal);
-      active.journal = journal;
-      active.controller.abort();
+      active.journal.state = "stopping";
+      cancelCommitted(active.journal);
+      await persist(active.lease, active.journal);
+      // Abort every step controller inside the serialization: running children take the
+      // transport abort, and parked capacity waits wake and exit as halted.
+      for (const controller of active.controllers.values()) controller.abort();
+      this.notifyWake(active);
     });
     await active.done;
     return statusOf(active.journal);
@@ -723,22 +1311,23 @@ export class WorkflowService {
         return success("status", statusOf(journal));
       }
       case "results": {
-        const { result, kind, error } = journal.attempt.observation ?? {};
-        if (result !== undefined && Buffer.byteLength(JSON.stringify(result)) > resultLimit)
-          throw new RunFailure("result_invalid", "Workflow result exceeds the byte limit");
-        const item = { stepId: journal.attempt.stepId, attemptId: journal.attempt.id };
-        return success("results", {
-          items: [
-            result === undefined
-              ? {
-                  ...item,
-                  unavailable: true as const,
-                  ...(kind && { provenance: kind }),
-                  ...(error && { error }),
-                }
-              : { ...item, provenance: "observed" as const, result },
-          ],
+        // Items keep plan-step order; a schema-violating observation carries its raw result
+        // alongside the error as honest evidence.
+        const items = journal.attempts.map((attempt) => {
+          const { result, kind, error } = attempt.observation ?? {};
+          if (result !== undefined && Buffer.byteLength(JSON.stringify(result)) > resultLimit)
+            throw new RunFailure("result_invalid", "Workflow result exceeds the byte limit");
+          const item = { stepId: attempt.stepId, attemptId: attempt.id };
+          return result === undefined
+            ? {
+                ...item,
+                unavailable: true,
+                ...(kind && { provenance: kind }),
+                ...(error && { error }),
+              }
+            : { ...item, provenance: "observed" as const, result, ...(error && { error }) };
         });
+        return success("results", { items });
       }
       case "stop": {
         if (!unfinished(journal)) return success("stop", statusOf(journal));

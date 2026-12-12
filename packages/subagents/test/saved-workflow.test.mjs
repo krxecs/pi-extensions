@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { removeDirectory } from "./cleanup.mjs";
 import { writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
@@ -41,7 +42,7 @@ async function fixture(delayMs = 0) {
     requests: () => requests,
     close: async () => {
       await new Promise((resolve) => server.close(resolve));
-      await rm(directory, { recursive: true, force: true });
+      await removeDirectory(directory);
     },
   };
 }
@@ -390,23 +391,6 @@ test("invalid launches reject before dispatch with no journal and no child", asy
         dagDefinition("too-many-steps", nineSteps),
         launchSaved("too-many-steps"),
         "invalid_request",
-      ],
-      [
-        "valid-dag",
-        dagDefinition("valid-dag", [step("a"), step("b", { dependsOn: ["a"] })]),
-        launchSaved("valid-dag"),
-        "unsupported_capability",
-      ],
-      [
-        "eight-step-dag",
-        dagDefinition(
-          "eight-step-dag",
-          Array.from({ length: 8 }, (_unused, index) =>
-            step(`s${index}`, index ? { dependsOn: [`s${index - 1}`] } : {}),
-          ),
-        ),
-        launchSaved("eight-step-dag"),
-        "unsupported_capability",
       ],
       [
         "oversized-inputs",

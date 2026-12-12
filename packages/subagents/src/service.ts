@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { ChildCapacity } from "./capacity.js";
 import { isObjectLike } from "./object.js";
 import {
   type ChildControl,
@@ -94,6 +95,12 @@ export type Config = {
   plannerProfile?: string;
   /** Planning child deadline in milliseconds; defaults to 30 seconds. */
   plannerDeadlineMs?: number;
+  /** Bounded wait for a shared child slot per workflow step; defaults to 60 seconds. */
+  capacityWaitMs?: number;
+  /** Parallel workflow steps per run; defaults to 2, at most the maximum plan size. */
+  parallelSteps?: number;
+  /** Concurrent workflow runs; defaults to 2, at most 64. */
+  activeRuns?: number;
 };
 export class RunFailure extends Error {
   constructor(
@@ -165,10 +172,11 @@ export class RunService {
   private runs = new Map<string, Map<string, Running>>();
   private stores = new Map<string, SessionStore>();
   private loaded = new Set<string>();
-  private active = 0;
   constructor(
     private pi: ExtensionAPI,
     private config: Config,
+    // Shared with workflow steps; direct calls never wait and are rejected at the cap.
+    private capacity: ChildCapacity = new ChildCapacity(config.childSlots ?? 4),
   ) {}
   attachSession(sessionId: string, store: SessionStore) {
     if (!sessionId) return;
@@ -279,7 +287,7 @@ export class RunService {
     if (!profile) throw new RunFailure("invalid_request", "Unknown profile");
     if (!prompt || prompt.length > MAX_TEXT_LENGTH)
       throw new RunFailure("invalid_request", "Invalid prompt");
-    if (this.active >= (this.config.childSlots ?? 4))
+    if (this.capacity.used >= this.capacity.limit)
       throw new RunFailure("capacity_exceeded", "All child slots are occupied");
     const now = new Date().toISOString();
     const record: StoredRecord = {
@@ -321,7 +329,10 @@ export class RunService {
     const run: Running = { record, controller, done: Promise.resolve() };
     this.persist(sessionId, record);
     this.session(sessionId).set(record.id, run);
-    this.active++;
+    // Acquire at the last synchronous point before the child starts so a persist
+    // failure above cannot leak a shared slot.
+    if (!this.capacity.tryAcquire())
+      throw new RunFailure("capacity_exceeded", "All child slots are occupied");
     run.done = Promise.resolve().then(async () => {
       let status: RunTerminal["status"] = "failed";
       try {
@@ -351,7 +362,7 @@ export class RunService {
           error: { code: "internal_error", message: "Could not supervise the child run" },
         };
       } finally {
-        this.active--;
+        this.capacity.release();
         record.status = status;
         record.updatedAt = new Date().toISOString();
         try {
