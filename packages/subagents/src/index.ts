@@ -12,6 +12,7 @@ import {
   validateToolResult,
   validateToolSpawn,
   validateToolSteer,
+  workflowCommandParams,
   workflowParams,
 } from "./contract.js";
 import { MAX_PLAN_STEPS } from "./definitions.js";
@@ -26,7 +27,7 @@ import {
   RunFailure,
   RunService,
 } from "./service.js";
-import { type WorkflowReply, WorkflowService } from "./workflow.js";
+import { JOURNAL_QUOTA_DEFAULT_BYTES, type WorkflowReply, WorkflowService } from "./workflow.js";
 
 export type {
   Method,
@@ -43,9 +44,10 @@ export type { ChildRecord, RunTerminal, RunUpdate } from "./service.js";
 export { RunFailure, VERIFIED_REFERENCE_CHANNELS } from "./service.js";
 export type { RawPiRpc, RunError, RunErrorCode } from "./transport.js";
 export type { WorkflowReply } from "./workflow.js";
+export { JOURNAL_QUOTA_DEFAULT_BYTES } from "./workflow.js";
 export type ForegroundConfig = Config;
 
-const workflowActions = new Set<string>(["launch", "status", "results", "stop"]);
+const workflowActions = new Set<string>(["launch", "status", "results", "stop", "continue"]);
 const reply = (value: unknown, failure = false) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value) }],
   details: value,
@@ -176,6 +178,15 @@ export function createSubagentsExtension(config: Config) {
   const activeRuns = config.activeRuns ?? 2;
   if (!Number.isSafeInteger(activeRuns) || activeRuns < 1 || activeRuns > 64)
     throw new Error("Invalid workflow active runs");
+  const journalQuotaBytes = config.journalQuotaBytes ?? JOURNAL_QUOTA_DEFAULT_BYTES;
+  // Hosts may tighten the shipped 100 MiB journal quota, but every override stays within a
+  // validated positive upper bound.
+  if (
+    !Number.isSafeInteger(journalQuotaBytes) ||
+    journalQuotaBytes < 1 ||
+    journalQuotaBytes > 10 * 1024 * 1024 * 1024
+  )
+    throw new Error("Invalid journal quota");
   // The planner is trusted host configuration like every other profile; without it, instruction
   // launches are refused rather than silently planned by an arbitrary profile.
   let planner: PlannerConfig | undefined;
@@ -209,6 +220,7 @@ export function createSubagentsExtension(config: Config) {
       capacityWaitMs,
       parallelSteps,
       activeRuns,
+      journalQuotaBytes,
     );
     let active: { id: string; ctx: ExtensionContext } | undefined;
     let unloaded = false;
@@ -241,6 +253,7 @@ export function createSubagentsExtension(config: Config) {
       input: unknown,
       ctx: ExtensionContext,
       signal?: AbortSignal,
+      human = false,
     ): Promise<WorkflowReply> {
       const action =
         input && typeof input === "object" && "action" in input && typeof input.action === "string"
@@ -257,9 +270,9 @@ export function createSubagentsExtension(config: Config) {
           input.version !== 1
         )
           throw new RunFailure("unsupported_version", "Unsupported workflow version");
-        if (action && !workflowActions.has(action))
+        if (action && !workflowActions.has(action) && !(human && action === "recover"))
           throw new RunFailure("unsupported_method", "Unsupported workflow action");
-        const request = checked(workflowParams, input);
+        const request = checked(human ? workflowCommandParams : workflowParams, input);
         return await workflows.action(request, ctx, session(ctx), signal);
       } catch (cause) {
         return { version: 1, action, ok: false, error: runError(cause) };
@@ -298,7 +311,7 @@ export function createSubagentsExtension(config: Config) {
         handler: async (args, ctx) => {
           let response: WorkflowReply;
           try {
-            response = await workflow(JSON.parse(args), ctx);
+            response = await workflow(JSON.parse(args), ctx, undefined, true);
           } catch {
             response = {
               version: 1,

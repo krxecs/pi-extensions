@@ -10,13 +10,14 @@ import {
   realpath,
   rename,
   rm,
+  stat,
 } from "node:fs/promises";
 import path from "node:path";
 import { type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import type { ChildCapacity } from "./capacity.js";
-import type { WorkflowRequest } from "./contract.js";
+import type { WorkflowCommand, WorkflowRequest } from "./contract.js";
 import {
   DEFINITION_NAME,
   definitionSha256,
@@ -49,10 +50,12 @@ export type WorkflowAttemptState =
   | "waiting_for_capacity"
   | "running"
   | "succeeded_observed"
+  | "succeeded_attested"
   | "failed_observed"
   | "uncertain"
   | "cancellation_requested"
-  | "cancelled_observed";
+  | "cancelled_observed"
+  | "abandoned";
 type WorkflowRunState = "active" | "interrupted" | "completed" | "failed" | "stopping" | "stopped";
 type Launch = Extract<WorkflowRequest, { action: "launch" }>["params"];
 type Scope = Launch["scope"];
@@ -93,6 +96,8 @@ type StepAttempt = {
   generation: number;
   cancellationRequestedAt?: string;
   observation?: Outcome;
+  /** Present on attempts created by a human attestation decision. */
+  attestation?: { actor: string; attestedAt: string; evidence: string };
   /** Frozen at launch resolution; present on multi-step journals only. */
   effectiveSettings?: WorkflowSettings;
 };
@@ -135,15 +140,21 @@ type Active = {
   tail: Promise<unknown>;
   done: Promise<void>;
   finished?: boolean;
+  /** Set when a continue() takeover owns this run; the execute tail finalizes its state. */
+  resumed?: boolean;
 };
 const resultLimit = 1024 * 1024;
+/** Shipped durable journal quota; the acceptance contract pins the 100 MiB boundary. */
+export const JOURNAL_QUOTA_DEFAULT_BYTES = 100 * 1024 * 1024;
+/** Run states whose journals quota pressure may evict; never active, stopping, or interrupted. */
+const TERMINAL_RUN_STATES = new Set(["completed", "failed", "stopped"]);
 const deadlineMs = 600_000;
 // Bounded planning children; launches beyond the cap are rejected before any child spawns.
 const plannerSlots = 2;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const now = () => new Date().toISOString();
-const success = <A extends WorkflowRequest["action"], R>(action: A, result: R) =>
+const success = <A extends string, R>(action: A, result: R) =>
   ({ version: 1, action, ok: true, result }) as const;
 const runFile = (root: string, id: string) => path.join(root, `${id}.json`);
 const leaseFile = (root: string, id: string, generation: number) =>
@@ -158,17 +169,23 @@ const ATTEMPT_STATES = new Set<WorkflowAttemptState>([
   "waiting_for_capacity",
   "running",
   "succeeded_observed",
+  "succeeded_attested",
   "failed_observed",
   "uncertain",
   "cancellation_requested",
   "cancelled_observed",
+  "abandoned",
 ]);
 const TERMINAL_STATES = new Set<WorkflowAttemptState>([
   "succeeded_observed",
+  "succeeded_attested",
   "failed_observed",
   "uncertain",
   "cancelled_observed",
+  "abandoned",
 ]);
+/** Attempt states whose result counts as verified completed work that continuation reuses. */
+const VERIFIED_STATES = new Set<WorkflowAttemptState>(["succeeded_observed", "succeeded_attested"]);
 // Corrupted or foreign attempt records must fail as invalid journals instead of crashing
 // readers or surfacing unknown states in status.
 function isAttemptRecord(attempt: unknown): attempt is StepAttempt {
@@ -180,8 +197,21 @@ function isAttemptRecord(attempt: unknown): attempt is StepAttempt {
     ATTEMPT_STATES.has(record.state as WorkflowAttemptState)
   );
 }
-const attemptFor = (journal: WorkflowJournal, stepId: string) =>
-  journal.attempts.find((attempt) => attempt.stepId === stepId);
+/** The newest attempt for a step; recovery decisions can append attempts after the first. */
+const currentAttempt = (journal: WorkflowJournal, stepId: string) => {
+  for (let index = journal.attempts.length - 1; index >= 0; index--) {
+    const attempt = journal.attempts[index];
+    if (attempt?.stepId === stepId) return attempt;
+  }
+  return undefined;
+};
+/** The newest attempt per step in first-seen order; stale attempts stay in the journal as
+ * evidence only and never surface as step state. */
+const currentAttempts = (journal: WorkflowJournal) => {
+  const seen = new Map<string, StepAttempt>();
+  for (const attempt of journal.attempts) seen.set(attempt.stepId, attempt);
+  return [...seen.values()];
+};
 
 // Strict-JSON guard mirroring the RPC record validator: non-finite or precision-losing
 // numbers are not valid workflow data. JSON.stringify would silently rewrite them as null,
@@ -324,6 +354,12 @@ async function canonicalProjectRoot(cwd: string) {
   }
 }
 
+/** True when the candidate path stays inside the trusted base directory. */
+const withinBase = async (base: string, candidate: string) => {
+  const relative = path.relative(await realpath(base), candidate);
+  return relative === "" || !(relative.startsWith("..") || path.isAbsolute(relative));
+};
+
 async function storage(
   ctx: ExtensionContext,
   scope: Scope,
@@ -463,13 +499,14 @@ function statusOf(journal: WorkflowJournal) {
     ...(journal.effectiveSettings !== undefined
       ? { effectiveSettings: journal.effectiveSettings }
       : {}),
-    steps: journal.attempts.map((attempt) => {
+    steps: currentAttempts(journal).map((attempt) => {
       const { result: _result, ...provenance } = attempt.observation ?? {};
       return {
         id: attempt.stepId,
         attemptId: attempt.id,
         state: attempt.state,
         ...(attempt.observation ? { provenance } : {}),
+        ...(attempt.attestation ? { attestation: attempt.attestation } : {}),
         ...(attempt.effectiveSettings !== undefined
           ? { effectiveSettings: attempt.effectiveSettings }
           : {}),
@@ -501,6 +538,8 @@ export class WorkflowService {
     private parallelSteps: number,
     /** Concurrent workflow runs per service; validated by the host before construction. */
     private activeRuns: number,
+    /** Durable journal quota in bytes; validated by the host before construction. */
+    private journalQuotaBytes: number,
   ) {}
 
   private scopes(ctx: ExtensionContext): Scope[] {
@@ -566,6 +605,225 @@ export class WorkflowService {
     }
   }
 
+  /**
+   * Takes over an interrupted run: reclaims the fenced lease, revalidates every step's
+   * workspace and profile against the current host, and redispatches only work that was
+   * never verified. Verified outputs are reused from the frozen snapshot; uncertain
+   * attempts wait for a human recovery decision and never redispatch on their own.
+   */
+  private async continueRun(ctx: ExtensionContext, location: Location, id: string) {
+    const held = this.active.get(id);
+    if (held?.lease.root === location.root && (await live(held.lease)))
+      throw new RunFailure(
+        "invalid_state",
+        "Workflow run is still active; stop it before continuing",
+      );
+    const lease = await acquire(location.root, id);
+    try {
+      const journal = await load(location, id);
+      if (unfinished(journal)) {
+        interrupt(journal);
+        await persist(lease, journal);
+      }
+      // Only never-dispatched work can continue. Uncertain evidence requires an explicit
+      // human recovery decision and never redispatches on its own.
+      const undecided = journal.plan.steps.flatMap((step) => {
+        const attempt = currentAttempt(journal, step.id);
+        return attempt?.state === "uncertain" ? [{ step, attempt }] : [];
+      });
+      if (undecided.length > 0)
+        throw new RunFailure(
+          "human_decision_required",
+          "Uncertain attempts require a human recovery decision",
+          {
+            pendingControls: undecided.map(({ step, attempt }) => ({
+              stepId: step.id,
+              attemptId: attempt.id,
+              options: ["abandon", "attest", "retry"],
+            })),
+          },
+        );
+      const states = journal.plan.steps.map((step) => currentAttempt(journal, step.id)?.state);
+      if (!states.some((state) => state === "pending" || state === "waiting_for_capacity")) {
+        // A run whose every current attempt is verified is complete; nothing remains to
+        // dispatch. Unverified leftovers keep their honest state.
+        if (states.every((state) => state !== undefined && VERIFIED_STATES.has(state))) {
+          journal.state = "completed";
+          await persist(lease, journal);
+        }
+        return statusOf(journal);
+      }
+      if (this.active.size + this.launching >= this.activeRuns)
+        throw new RunFailure("capacity_exceeded", "Workflow runs are at capacity");
+      // Revalidate the trusted workspace and profile for every step at takeover, before
+      // any dispatch: a profile that vanished or a workspace that moved rejects the run.
+      const base =
+        location.scope === "project"
+          ? await canonicalProjectRoot(ctx.cwd)
+          : await realpath(ctx.cwd);
+      const resolved = new Map<string, ResolvedStep>();
+      for (const step of journal.plan.steps) {
+        const configured = this.profiles[step.profile];
+        if (!configured) throw new RunFailure("invalid_request", "Unavailable workflow profile");
+        const frozen =
+          journal.effectiveSettings ?? currentAttempt(journal, step.id)?.effectiveSettings;
+        if (frozen === undefined)
+          throw new RunFailure("result_unavailable", "Workflow run is missing its frozen settings");
+        let frozenRealpath: string;
+        try {
+          frozenRealpath = await realpath(frozen.cwd);
+        } catch {
+          // The workspace is gone: a vanished directory is no longer a trusted base.
+          throw new RunFailure("unauthorized", "Workflow workspace is no longer trusted");
+        }
+        if (frozenRealpath !== frozen.cwd || !(await withinBase(base, frozen.cwd)))
+          throw new RunFailure("unauthorized", "Workflow workspace is no longer trusted");
+        const cwdRequest = step.settings?.cwd;
+        if (cwdRequest !== undefined) {
+          const revalidated = await resolveStepCwd(
+            cwdRequest,
+            base,
+            await realpath(configured.cwd),
+          );
+          if (revalidated !== frozen.cwd)
+            throw new RunFailure("unauthorized", "Workflow workspace policy changed since launch");
+        }
+        const profileBase = await realpath(configured.cwd);
+        const profile = {
+          ...configured,
+          args: [...(configured.args ?? [])],
+          env: { ...(configured.env ?? process.env) },
+        };
+        profile.cliPath = path.resolve(profileBase, profile.cliPath ?? defaultCliPath);
+        profile.cwd = frozen.cwd;
+        resolved.set(step.id, {
+          profile,
+          environment: configured.env ? "configured" : "inherited",
+          settings: frozen,
+          cwdRequest,
+          base,
+          profileBase,
+        });
+      }
+      journal.state = "active";
+      const active: Active = {
+        lease,
+        journal,
+        controllers: new Map(journal.plan.steps.map((step) => [step.id, new AbortController()])),
+        drivers: new Map(),
+        committed: 0,
+        waiters: new Set(),
+        resolved,
+        tail: Promise.resolve(),
+        done: Promise.resolve(),
+        resumed: true,
+      };
+      this.active.set(id, active);
+      try {
+        await persist(lease, journal);
+        if (this.closing)
+          throw new RunFailure("invalid_state", "Workflow service is shutting down");
+      } catch (error) {
+        this.active.delete(id);
+        throw error;
+      }
+      active.done = this.execute(active);
+      void active.done.catch(() => {});
+      return statusOf(journal);
+    } finally {
+      // The lease is only released here when execute() never took ownership; a run that
+      // started owns its lease until its drivers finish.
+      if (!this.active.has(id)) await release(lease).catch(() => {});
+    }
+  }
+
+  /**
+   * Human-only recovery decision on an uncertain attempt: attest records a typed human
+   * attestation as a new attempt and preserves the original evidence; retry queues a new
+   * attempt after an explicit duplicate-effect acknowledgment; abandon closes the attempt
+   * and fails the run. The model-facing tool never reaches this path.
+   */
+  private async recoverRun(
+    location: Location,
+    journal: WorkflowJournal,
+    params: Extract<WorkflowCommand, { action: "recover" }>["params"],
+  ) {
+    if (!journal.plan.steps.some((candidate) => candidate.id === params.stepId))
+      throw new RunFailure("invalid_request", "Unknown workflow step");
+    const target = journal.attempts.find((attempt) => attempt.id === params.attemptId);
+    if (
+      !target ||
+      target.stepId !== params.stepId ||
+      target.state !== "uncertain" ||
+      currentAttempt(journal, params.stepId)?.id !== params.attemptId
+    )
+      throw new RunFailure(
+        "invalid_state",
+        "Attempt is not a current uncertain attempt for this step",
+      );
+    if (params.decision === "retry" && params.acknowledgeDuplicateEffects !== true)
+      throw new RunFailure(
+        "invalid_request",
+        "Retry dispatches the step again and can duplicate side effects; acknowledge with acknowledgeDuplicateEffects",
+      );
+    const lease = await acquire(location.root, journal.id);
+    try {
+      const current = await load(location, journal.id);
+      const decided = current.attempts.find((attempt) => attempt.id === params.attemptId);
+      if (
+        !decided ||
+        decided.state !== "uncertain" ||
+        currentAttempt(current, params.stepId)?.id !== params.attemptId
+      )
+        throw new RunFailure(
+          "invalid_state",
+          "Attempt is no longer a current uncertain attempt for this step",
+        );
+      if (params.decision === "attest") {
+        const actor = params.actor;
+        const evidence = params.evidence;
+        const result = params.result;
+        if (!actor || !evidence || result === undefined)
+          throw new RunFailure(
+            "invalid_request",
+            "Attestation requires actor, evidence, and result",
+          );
+        if (Buffer.byteLength(result) > resultLimit)
+          throw new RunFailure("result_invalid", "Attested result exceeds the byte limit");
+        const now = new Date().toISOString();
+        current.attempts.push({
+          id: randomUUID(),
+          stepId: params.stepId,
+          state: "succeeded_attested",
+          intentAt: now,
+          generation: lease.generation,
+          attestation: { actor, attestedAt: now, evidence },
+          observation: { kind: "observed", result },
+          ...(decided.effectiveSettings !== undefined
+            ? { effectiveSettings: decided.effectiveSettings }
+            : {}),
+        });
+      } else if (params.decision === "retry") {
+        current.attempts.push({
+          id: randomUUID(),
+          stepId: params.stepId,
+          state: "pending",
+          generation: lease.generation,
+          ...(decided.effectiveSettings !== undefined
+            ? { effectiveSettings: decided.effectiveSettings }
+            : {}),
+        });
+      } else {
+        decided.state = "abandoned";
+        current.state = "failed";
+      }
+      await persist(lease, current);
+      return statusOf(current);
+    } finally {
+      await release(lease);
+    }
+  }
+
   private async locate(ctx: ExtensionContext, id: string) {
     for (const scope of this.scopes(ctx)) {
       const location = await storage(ctx, scope);
@@ -576,6 +834,53 @@ export class WorkflowService {
       }
     }
     throw new RunFailure("unknown_run", "Unknown workflow run");
+  }
+
+  /**
+   * Durable journal quota, measured after the new journal is persisted. Quota pressure evicts
+   * the oldest terminal runs only, and only when evicting them would actually make room: when
+   * that is insufficient the launch rejects without destroying active, interrupted, or
+   * uncertain evidence. Unreadable journals occupy quota but are never evicted.
+   */
+  private async enforceQuota(root: string, protectedId: string) {
+    const entries: { id: string; size: number; updatedAt: string; terminal: boolean }[] = [];
+    for (const name of await readdir(root)) {
+      if (!name.endsWith(".json")) continue;
+      const id = name.slice(0, -5);
+      if (!uuid.test(id)) continue;
+      const file = path.join(root, name);
+      const { size } = await stat(file);
+      let terminal = false;
+      let updatedAt = "";
+      try {
+        const parsed = JSON.parse(await readFile(file, "utf8"));
+        updatedAt = typeof parsed?.updatedAt === "string" ? parsed.updatedAt : "";
+        // A journal whose attempts cannot be read is treated as carrying uncertain evidence.
+        const uncertain = Array.isArray(parsed?.attempts)
+          ? parsed.attempts.some((attempt: { state?: unknown }) => attempt?.state === "uncertain")
+          : true;
+        terminal =
+          !uncertain && typeof parsed?.state === "string" && TERMINAL_RUN_STATES.has(parsed.state);
+      } catch {
+        // Unreadable evidence still occupies quota but is never evicted.
+      }
+      entries.push({ id, size, updatedAt, terminal });
+    }
+    let total = 0;
+    for (const entry of entries) total += entry.size;
+    if (total <= this.journalQuotaBytes) return;
+    const evictable = entries.filter((entry) => entry.terminal && entry.id !== protectedId);
+    const evictableBytes = evictable.reduce((sum, entry) => sum + entry.size, 0);
+    if (total - evictableBytes > this.journalQuotaBytes)
+      throw new RunFailure("capacity_exceeded", "Durable journal quota is exhausted");
+    evictable.sort((a, b) =>
+      a.updatedAt < b.updatedAt ? -1 : a.updatedAt > b.updatedAt ? 1 : a.id < b.id ? -1 : 1,
+    );
+    for (const entry of evictable) {
+      if (total <= this.journalQuotaBytes) break;
+      await rm(path.join(root, `${entry.id}.json`), { force: true });
+      total -= entry.size;
+    }
   }
 
   private async launch(
@@ -737,7 +1042,11 @@ export class WorkflowService {
         await assertLease(lease);
         if (this.closing)
           throw new RunFailure("invalid_state", "Workflow service is shutting down");
+        await this.enforceQuota(location.root, id);
       } catch (error) {
+        // A rejected launch leaves no journal behind: drop the freshly persisted file
+        // (absent when persistence itself failed) and release the lease generation.
+        await rm(path.join(location.root, `${id}.json`), { force: true });
         await release(lease);
         throw error;
       }
@@ -823,6 +1132,15 @@ export class WorkflowService {
       // ended uncertain keeps that evidence even though the run reports the stop.
       await serialize(active, async () => {
         if (active.journal.state === "stopping") active.journal.state = "stopped";
+        else if (active.resumed && active.journal.state === "active")
+          // A resumed run ends where its evidence ends: every current attempt verified
+          // completes the run; any unverified step leaves it honestly failed.
+          active.journal.state = active.journal.plan.steps.every((candidate) => {
+            const item = currentAttempt(active.journal, candidate.id);
+            return item?.state !== undefined && VERIFIED_STATES.has(item.state);
+          })
+            ? "completed"
+            : "failed";
         await persist(active.lease, active.journal);
       });
     } catch {
@@ -842,12 +1160,17 @@ export class WorkflowService {
     const controller = active.controllers.get(step.id);
     if (!controller) return;
     try {
+      // A verified attempt is reused from the frozen snapshot; a resumed run never
+      // redispatches work that already has an observed or attested outcome.
+      const verified = currentAttempt(active.journal, step.id)?.state;
+      if (verified !== undefined && VERIFIED_STATES.has(verified)) return;
       // Dependencies must have succeeded while the run is still active; otherwise the
       // dependent never dispatches and its attempt stays honestly pending.
       for (const dep of step.dependsOn) {
         const dependency = active.drivers.get(dep);
         if (dependency) await dependency;
-        if (attemptFor(active.journal, dep)?.state !== "succeeded_observed") return;
+        const depState = currentAttempt(active.journal, dep)?.state;
+        if (depState === undefined || !VERIFIED_STATES.has(depState)) return;
         if (active.journal.state !== "active") return;
       }
       const acquired = await this.acquireCapacity(active, step, controller);
@@ -867,7 +1190,7 @@ export class WorkflowService {
         // landing during materialization prevents the dispatch entirely.
         const dispatched = await serialize(active, async () => {
           if (active.journal.state !== "active") return false;
-          const current = attemptFor(active.journal, step.id);
+          const current = currentAttempt(active.journal, step.id);
           if (!current || (current.state !== "pending" && current.state !== "waiting_for_capacity"))
             return false;
           current.state = "running";
@@ -905,7 +1228,7 @@ export class WorkflowService {
         // the step settles as cancelled without fabricating an outcome.
         if (controller.signal.aborted || active.journal.state !== "active") {
           await serialize(active, async () => {
-            const current = attemptFor(active.journal, step.id);
+            const current = currentAttempt(active.journal, step.id);
             if (
               current &&
               (current.state === "running" || current.state === "cancellation_requested")
@@ -1015,11 +1338,11 @@ export class WorkflowService {
   ): Promise<"acquired" | "waited" | "halted"> {
     if (
       active.journal.state === "active" &&
-      attemptFor(active.journal, step.id)?.state === "pending"
+      currentAttempt(active.journal, step.id)?.state === "pending"
     ) {
       await serialize(active, async () => {
         if (active.journal.state !== "active") return;
-        const current = attemptFor(active.journal, step.id);
+        const current = currentAttempt(active.journal, step.id);
         if (!current || current.state !== "pending") return;
         current.state = "waiting_for_capacity";
         await persist(active.lease, active.journal);
@@ -1028,7 +1351,7 @@ export class WorkflowService {
       });
     }
     if (active.journal.state !== "active") return "halted";
-    if (attemptFor(active.journal, step.id)?.state !== "waiting_for_capacity") return "halted";
+    if (currentAttempt(active.journal, step.id)?.state !== "waiting_for_capacity") return "halted";
     const controller = active.controllers.get(step.id);
     if (!controller || controller.signal.aborted) return "halted";
     // Recheck capacity right before parking: a release that landed during the journal
@@ -1093,7 +1416,7 @@ export class WorkflowService {
   private async expireCapacityWait(active: Active, step: WorkflowStep) {
     await serialize(active, async () => {
       if (active.journal.state !== "active") return;
-      const attempt = attemptFor(active.journal, step.id);
+      const attempt = currentAttempt(active.journal, step.id);
       if (!attempt || attempt.state !== "waiting_for_capacity") return;
       attempt.state = "failed_observed";
       attempt.observation = {
@@ -1114,12 +1437,14 @@ export class WorkflowService {
     // References keep declaration order and every reference materializes an entry, so
     // several references may target one dependency (for example distinct keys). Entries
     // are a bounded array, never a lookup table, so no reference can overwrite another.
-    const entries: { stepId: string; provenance: "observed"; value: unknown }[] = [];
+    const entries: { stepId: string; provenance: "observed" | "attested"; value: unknown }[] = [];
     for (const ref of step.resultRefs) {
-      const dependency = attemptFor(active.journal, ref.stepId);
+      const dependency = currentAttempt(active.journal, ref.stepId);
       const raw =
-        dependency?.state === "succeeded_observed" ? dependency.observation?.result : undefined;
-      if (raw === undefined)
+        dependency?.state !== undefined && VERIFIED_STATES.has(dependency.state)
+          ? dependency.observation?.result
+          : undefined;
+      if (raw === undefined || dependency === undefined)
         throw new RunFailure("result_invalid", "Verified prerequisite result is unavailable");
       const depStep = active.journal.plan.steps.find((candidate) => candidate.id === ref.stepId);
       let value: unknown;
@@ -1139,7 +1464,11 @@ export class WorkflowService {
       } else {
         value = raw;
       }
-      entries.push({ stepId: ref.stepId, provenance: "observed", value });
+      entries.push({
+        stepId: ref.stepId,
+        provenance: dependency.attestation ? "attested" : "observed",
+        value,
+      });
     }
     const prompt = `${step.prompt}\n\nVerified prerequisite results (JSON):\n${JSON.stringify(entries)}`;
     if (prompt.length > MAX_TEXT_LENGTH)
@@ -1174,7 +1503,7 @@ export class WorkflowService {
 
   private async settle(active: Active, step: WorkflowStep, outcome: Outcome) {
     await serialize(active, async () => {
-      const attempt = attemptFor(active.journal, step.id);
+      const attempt = currentAttempt(active.journal, step.id);
       if (!attempt) return;
       if (
         attempt.cancellationRequestedAt !== undefined &&
@@ -1210,7 +1539,10 @@ export class WorkflowService {
           attempt.observation = outcome;
           if (
             active.journal.state === "active" &&
-            active.journal.attempts.every((item) => item.state === "succeeded_observed")
+            active.journal.plan.steps.every((candidate) => {
+              const item = currentAttempt(active.journal, candidate.id);
+              return item?.state !== undefined && VERIFIED_STATES.has(item.state);
+            })
           )
             active.journal.state = "completed";
         }
@@ -1239,7 +1571,7 @@ export class WorkflowService {
       // Only the first failure while the run is active settles; concurrent failures leave
       // the other attempt honestly pending.
       if (active.journal.state !== "active") return;
-      const attempt = attemptFor(active.journal, step.id);
+      const attempt = currentAttempt(active.journal, step.id);
       if (
         !attempt ||
         TERMINAL_STATES.has(attempt.state) ||
@@ -1288,7 +1620,7 @@ export class WorkflowService {
   }
 
   async action(
-    request: WorkflowRequest,
+    request: WorkflowCommand,
     ctx: ExtensionContext,
     sessionId: string,
     signal?: AbortSignal,
@@ -1313,7 +1645,7 @@ export class WorkflowService {
       case "results": {
         // Items keep plan-step order; a schema-violating observation carries its raw result
         // alongside the error as honest evidence.
-        const items = journal.attempts.map((attempt) => {
+        const items = currentAttempts(journal).map((attempt) => {
           const { result, kind, error } = attempt.observation ?? {};
           if (result !== undefined && Buffer.byteLength(JSON.stringify(result)) > resultLimit)
             throw new RunFailure("result_invalid", "Workflow result exceeds the byte limit");
@@ -1325,7 +1657,12 @@ export class WorkflowService {
                 ...(kind && { provenance: kind }),
                 ...(error && { error }),
               }
-            : { ...item, provenance: "observed" as const, result, ...(error && { error }) };
+            : {
+                ...item,
+                provenance: attempt.attestation ? ("attested" as const) : ("observed" as const),
+                result,
+                ...(error && { error }),
+              };
         });
         return success("results", { items });
       }
@@ -1335,6 +1672,10 @@ export class WorkflowService {
         if (active?.lease.root === location.root) return success("stop", await this.stop(active));
         return success("stop", statusOf(await this.interruptOrStop(location, id)));
       }
+      case "continue":
+        return success("continue", await this.continueRun(ctx, location, id));
+      case "recover":
+        return success("recover", await this.recoverRun(location, journal, request.params));
     }
   }
 }
