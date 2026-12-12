@@ -176,6 +176,12 @@ test("a launch under quota pressure evicts the oldest terminal run only", {
       params: { id: "a1000000-0000-4000-8000-000000000001" },
     });
     expect(pruned.details.error.code).toBe("unknown_run");
+    const prunedStatus = await h.call({
+      version: 1,
+      action: "status",
+      params: { id: "a1000000-0000-4000-8000-000000000001" },
+    });
+    expect(prunedStatus.details.error.code).toBe("unknown_run");
     const surviving = await h.call({
       version: 1,
       action: "results",
@@ -278,6 +284,98 @@ test("the journal quota ships the contract's 100 MiB default and validates overr
     const h = host(f.directory);
     const launched = await h.call(launch);
     expect(launched.details.ok).toBe(true);
+  } finally {
+    await f.close();
+  }
+});
+
+test("an in-flight cancellation attempt keeps its journal even in a terminal run", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeSavedDefinition(f.directory, savedDefinition({ prompt: "Reply QUOTA_OK" }));
+    // A cancellation_requested attempt has no terminal observation: the journal still
+    // carries dispatch-in-flight evidence, so quota pressure must not evict it even
+    // though the run itself is terminal.
+    const inFlight = await seedJournal(f.directory, {
+      id: "e1000000-0000-4000-8000-000000000001",
+      state: "failed",
+      attempts: [
+        {
+          id: "attempt-e",
+          stepId: "only",
+          state: "cancellation_requested",
+          intentAt: STAMP,
+          cancellationRequestedAt: STAMP,
+          generation: 1,
+        },
+      ],
+      prompt: "x".repeat(2048),
+    });
+    const h = host(f.directory, { journalQuotaBytes: inFlight.size - 1 });
+    const refused = await h.call(launch);
+    expect(refused.details.error.code).toBe("capacity_exceeded");
+    await expect(stat(inFlight.file)).resolves.toBeTruthy();
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("the quota admits a launch at exactly the remaining bytes and rejects one byte over", {
+  timeout: 30000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeSavedDefinition(f.directory, savedDefinition({ prompt: "Reply QUOTA_OK" }));
+    // A protected uncertain journal pins S bytes of the quota. The new run's launch-shape
+    // journal size L is measured from the rejection's usedBytes detail rather than mirrored
+    // here, so the boundary stays honest as the journal shape evolves.
+    const seed = await seedJournal(f.directory, {
+      id: "d1000000-0000-4000-8000-000000000001",
+      state: "failed",
+      attempts: [
+        {
+          id: "attempt-d",
+          stepId: "only",
+          state: "uncertain",
+          intentAt: STAMP,
+          generation: 1,
+          observation: {
+            kind: "uncertain",
+            error: { code: "transport_lost", message: "Controller lost after dispatch intent" },
+          },
+        },
+      ],
+      prompt: "x".repeat(1024),
+    });
+    const measuring = host(f.directory, { journalQuotaBytes: 1 });
+    const measured = await measuring.call(launch);
+    expect(measured.details.error.code).toBe("capacity_exceeded");
+    const launchBytes = measured.details.error.details.usedBytes - seed.size;
+    expect(launchBytes).toBeGreaterThan(0);
+
+    // One byte over the admission the launch rejects without evicting anything; the
+    // rejection reports the exact admission total (seed + the new journal's bytes).
+    const over = host(f.directory, { journalQuotaBytes: seed.size + launchBytes - 1 });
+    const refused = await over.call(launch);
+    expect(refused.details.error.code).toBe("capacity_exceeded");
+    expect(refused.details.error.details.usedBytes).toBe(seed.size + launchBytes);
+    await expect(stat(seed.file)).resolves.toBeTruthy();
+
+    // At exactly seed + L the admission fits with no eviction: the protected seed survives.
+    const exact = host(f.directory, { journalQuotaBytes: seed.size + launchBytes });
+    const admitted = await exact.call(launch);
+    expect(admitted.details.ok).toBe(true);
+    await expect(stat(seed.file)).resolves.toBeTruthy();
+    // Let the admitted run settle before the fixture closes.
+    const { id } = admitted.details.result;
+    for (let i = 0; i < 200; i++) {
+      const state = await exact.call({ version: 1, action: "status", params: { id } });
+      if (state.details.ok && state.details.result.state !== "active") break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   } finally {
     await f.close();
   }

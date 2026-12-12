@@ -2,11 +2,20 @@ import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises"
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { removeDirectory } from "./cleanup.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+
+// Mirrors the launch resolution: the harness profile configures no explicit CLI, so a launch
+// freezes the default RPC entry CLI. Seeded journals carry the same resolved absolute path,
+// because takeover dispatches with the frozen value verbatim.
+const defaultCliPath = path.join(
+  path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"))),
+  "cli.js",
+);
 
 /** Extracts the user prompt text from a captured provider request body. */
 const promptText = (body) => {
@@ -62,7 +71,7 @@ async function fixture({ routes = {} } = {}) {
   };
 }
 
-function host(fixtureDirectory, config = {}) {
+function host(fixtureDirectory, config = {}, ctxOverrides = {}) {
   const tools = new Map();
   const handlers = new Map();
   const commands = new Map();
@@ -91,6 +100,7 @@ function host(fixtureDirectory, config = {}) {
   const context = () => ({
     cwd: profile.cwd,
     isProjectTrusted: () => true,
+    ...ctxOverrides,
     sessionManager: {
       getSessionId: () => "parent-1",
       getEntries: () => entries,
@@ -133,7 +143,10 @@ const step = (id, prompt, extra = {}) => ({
 const STAMP = "2026-12-12T00:00:00.000Z";
 
 /** Seeds an interrupted journal on disk and returns its run id. */
-async function seedJournal(directory, { id, state, steps, attempts, settings: settingsOverride }) {
+async function seedJournal(
+  directory,
+  { id, state, steps, attempts, settings: settingsOverride, cwdRequest },
+) {
   const root = await realpath(directory);
   const workflowsDir = path.join(root, ".pixt", "workflows");
   await mkdir(workflowsDir, { recursive: true });
@@ -142,7 +155,8 @@ async function seedJournal(directory, { id, state, steps, attempts, settings: se
   const settings = {
     profile: "coding",
     cwd: root,
-    cliPath: "fixture-cli",
+    // Launch freezes the resolved absolute CLI path; takeover dispatches with it verbatim.
+    cliPath: defaultCliPath,
     customArguments: true,
     environment: "configured",
     allowConfirm: false,
@@ -155,6 +169,7 @@ async function seedJournal(directory, { id, state, steps, attempts, settings: se
     id,
     scope: "project",
     origin: { sessionId: "old-session", cwd: root },
+    cwdRequest,
     state,
     plan: {
       version: 1,
@@ -248,6 +263,10 @@ test("human recover retry requires an explicit duplicate-effect acknowledgment a
       }),
     );
     expect(retried).toMatchObject({ version: 1, action: "recover", ok: true });
+    // The success response restates the duplicate-effect warning even when the
+    // acknowledgment is supplied in the same command.
+    expect(retried.result.notice).toContain("duplicate side effects");
+    expect(retried.result.notice).toContain("call continue");
     const journal = JSON.parse(
       await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
     );
@@ -362,6 +381,109 @@ test("continue refuses while this controller owns a live run and repeated stop/c
   if (again.details.ok)
     expect(["completed", "failed", "stopped"]).toContain(again.details.result.state);
   expect(f.requests()).toBe(1);
+});
+
+test("a stale controller cannot write or dispatch after its lease is fenced", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture({ routes: { slow: { content: "SLOW_RESULT" } } });
+  const release = f.gate("slow");
+  await writeSavedDefinition(f.directory, savedDefinition({ prompt: "[route:slow] slow step" }));
+  const h = host(f.directory);
+  const launched = await h.call({
+    version: 1,
+    action: "launch",
+    params: { scope: "project", source: { kind: "saved", name: "only", inputs: {} } },
+  });
+  expect(launched.details.ok).toBe(true);
+  const { id } = launched.details.result;
+  await until(() => f.requests() === 1);
+  const journalPath = path.join(f.directory, ".pixt", "workflows", `${id}.json`);
+  const journalDir = path.dirname(journalPath);
+  const running = JSON.parse(await readFile(journalPath, "utf8"));
+  expect(running.state).toBe("active");
+  expect(running.attempts[0]).toMatchObject({ state: "running", generation: 1 });
+  // A competing controller fences the stale one: a newer generation lease file exists.
+  await writeFile(path.join(journalDir, `${id}.lease.2`), "2147483647");
+  // The stale controller's stop cannot persist: its generation is fenced.
+  const stop = await h.call({ version: 1, action: "stop", params: { id } });
+  expect(stop.details).toMatchObject({
+    version: 1,
+    action: "stop",
+    ok: false,
+    error: { code: "lease_conflict" },
+  });
+  // The fenced journal is untouched: no cancellation was journaled.
+  const afterStop = JSON.parse(await readFile(journalPath, "utf8"));
+  expect(afterStop.attempts[0].state).toBe("running");
+  expect(afterStop.attempts[0].cancellationRequestedAt).toBeUndefined();
+  // The late observation also cannot land: releasing the gate yields nothing durable.
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const afterSettle = JSON.parse(await readFile(journalPath, "utf8"));
+  expect(afterSettle.attempts[0].state).toBe("running");
+  expect(afterSettle.attempts[0].observation).toBeUndefined();
+  expect(f.requests()).toBe(1);
+  // A fresh controller takes over the fenced run: the dispatched attempt has no durable
+  // observation, so the takeover strands it to uncertain and only a human can decide.
+  const h2 = host(f.directory);
+  const continued = await h2.call(continueRequest(id));
+  expect(continued.details).toMatchObject({
+    version: 1,
+    action: "continue",
+    ok: false,
+    error: { code: "human_decision_required" },
+  });
+  const afterTakeover = JSON.parse(await readFile(journalPath, "utf8"));
+  expect(afterTakeover.state).toBe("interrupted");
+  expect(afterTakeover.attempts[0]).toMatchObject({ state: "uncertain" });
+  expect(f.requests()).toBe(1);
+});
+
+test("a session without scope authorization cannot read or continue another session's run", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const id = "9f4a2c1e-7b3d-4e5f-8a6b-1c2d3e4f5a6b";
+    await seedJournal(f.directory, {
+      id,
+      state: "interrupted",
+      steps: [step("a", "first")],
+      attempts: [
+        {
+          id: "attempt-a",
+          stepId: "a",
+          state: "uncertain",
+          intentAt: STAMP,
+          generation: 1,
+          observation: { kind: "error", error: { code: "transport_lost", message: "lost" } },
+        },
+      ],
+    });
+    // The same project, but a session that is no longer trusted: its scope search
+    // covers user scope only, so the project-scoped journal is invisible without
+    // leaking whether it exists.
+    const untrusted = host(f.directory, {}, { isProjectTrusted: () => false });
+    const untrustedStatus = await untrusted.call(statusRequest(id));
+    expect(untrustedStatus.details).toMatchObject({ ok: false, error: { code: "unknown_run" } });
+    const untrustedContinue = await untrusted.call(continueRequest(id));
+    expect(untrustedContinue.details).toMatchObject({
+      ok: false,
+      error: { code: "unknown_run" },
+    });
+    // A session in a different project: the journal is invisible to its scope search.
+    const otherDirectory = path.join(f.directory, "other-project");
+    await mkdir(otherDirectory);
+    const outsider = host(otherDirectory);
+    const outsiderStatus = await outsider.call(statusRequest(id));
+    expect(outsiderStatus.details).toMatchObject({ ok: false, error: { code: "unknown_run" } });
+    const outsiderContinue = await outsider.call(continueRequest(id));
+    expect(outsiderContinue.details).toMatchObject({ ok: false, error: { code: "unknown_run" } });
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
 });
 
 test("continue on a journal leased by a live controller fails with lease_conflict", {
@@ -540,6 +662,20 @@ test("human recover attests an uncertain attempt, preserves the original evidenc
       },
       { id: "b", state: "pending" },
     ]);
+    // Status reports the attested provenance separately and keeps the full attempt history,
+    // so the original uncertainty stays inspectable by attempt id.
+    expect(status.details.result.steps[0].provenance).toEqual({ kind: "attested" });
+    const history = status.details.result.steps[0].attempts;
+    expect(history).toHaveLength(2);
+    expect(history[0]).toMatchObject({
+      id: "attempt-a",
+      state: "uncertain",
+      error: { code: "transport_lost" },
+    });
+    expect(history[1]).toMatchObject({
+      state: "succeeded_attested",
+      attestation: { actor: "alice" },
+    });
     const journal = JSON.parse(
       await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
     );
@@ -660,6 +796,145 @@ test("continue redispatches pending steps of an interrupted run and reuses verif
     const prompt = promptText(f.bodies[0]);
     expect(prompt).toContain("consume XYZQ");
     expect(prompt).toContain('"value":"RESULT_A"');
+  } finally {
+    await f.close();
+  }
+});
+
+test("continue never dispatches the pending siblings of a failed run", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const id = "b7d2c4e6-8f0a-4b1c-9d3e-5f7a9c1e3b5d";
+    await seedJournal(f.directory, {
+      id,
+      state: "failed",
+      steps: [step("a", "first"), step("b", "independent sibling")],
+      attempts: [
+        {
+          id: "attempt-a",
+          stepId: "a",
+          state: "failed_observed",
+          intentAt: STAMP,
+          generation: 1,
+          observation: {
+            kind: "observed",
+            error: { code: "result_invalid", message: "Result did not match the schema" },
+          },
+        },
+        { id: "attempt-b", stepId: "b", state: "pending", generation: 1 },
+      ],
+    });
+    const h = host(f.directory);
+    // A failed run is a terminal verdict: continue reports it without dispatching the
+    // never-dispatched sibling, which would carry real side effects for a doomed run.
+    const continued = await h.call(continueRequest(id));
+    expect(continued.details.ok).toBe(true);
+    expect(continued.details.result.state).toBe("failed");
+    expect(f.requests()).toBe(0);
+    expect((await settledStatus(h, id)).state).toBe("failed");
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("recover attest rejects a result that violates the step output schema", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const id = "c9e4a6b8-0d2f-4e3a-b5c7-1d9f3a5b7c9e";
+    await seedJournal(f.directory, {
+      id,
+      state: "interrupted",
+      steps: [
+        step("a", "first", {
+          outputSchema: {
+            type: "object",
+            properties: { answer: { type: "string" } },
+            required: ["answer"],
+            additionalProperties: false,
+          },
+        }),
+      ],
+      attempts: [
+        {
+          id: "attempt-a",
+          stepId: "a",
+          state: "uncertain",
+          intentAt: STAMP,
+          generation: 1,
+          observation: {
+            kind: "uncertain",
+            error: { code: "transport_lost", message: "Controller lost after dispatch intent" },
+          },
+        },
+      ],
+    });
+    const h = host(f.directory);
+    const envelope = (result) =>
+      JSON.stringify({
+        version: 1,
+        action: "recover",
+        params: {
+          id,
+          stepId: "a",
+          attemptId: "attempt-a",
+          decision: "attest",
+          actor: "alice",
+          evidence: "hand-checked the provider transcript",
+          result,
+        },
+      });
+    // Dependents consume attested results through resultRefs, so an attestation must be
+    // schema-conforming just like an observed result.
+    const rejected = await h.command("workflow", envelope("not the schema"));
+    expect(rejected).toMatchObject({
+      version: 1,
+      action: "recover",
+      ok: false,
+      error: { code: "result_invalid" },
+    });
+    // The rejected attestation leaves no new attempt: the original evidence stands.
+    const journal = JSON.parse(
+      await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
+    );
+    expect(journal.attempts).toHaveLength(1);
+    expect(journal.attempts[0]).toMatchObject({ id: "attempt-a", state: "uncertain" });
+    expect(f.requests()).toBe(0);
+    const accepted = await h.command("workflow", envelope(JSON.stringify({ answer: "42" })));
+    expect(accepted).toMatchObject({ version: 1, action: "recover", ok: true });
+  } finally {
+    await f.close();
+  }
+});
+
+test("continue re-resolves a run-level cwd override recorded at launch", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const id = "d1f3b5c7-2e4a-4f6b-8d0c-3e5a7b9c1d3f";
+    await mkdir(path.join(f.directory, "workdir"), { recursive: true });
+    const root = await realpath(f.directory);
+    await seedJournal(f.directory, {
+      id,
+      state: "interrupted",
+      cwdRequest: "workdir",
+      steps: [step("a", "workdir probe")],
+      attempts: [{ id: "attempt-a", stepId: "a", state: "pending", generation: 1 }],
+      settings: { cwd: path.join(root, "workdir") },
+    });
+    const h = host(f.directory);
+    // The launch recorded the run-level cwd request in the journal, so takeover re-resolves
+    // the same request and the dispatch fence accepts the frozen workspace.
+    const continued = await h.call(continueRequest(id));
+    expect(continued.details.ok).toBe(true);
+    const settled = await settledStatus(h, id);
+    expect(settled.state).toBe("completed");
+    expect(f.requests()).toBe(1);
   } finally {
     await f.close();
   }

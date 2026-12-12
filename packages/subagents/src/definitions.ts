@@ -392,6 +392,12 @@ async function realpathDirectory(target: string, what: string): Promise<string> 
   return real;
 }
 
+/** True when a resolved candidate path stays inside the trusted base directory. */
+export function isWithinTrustedBase(realBase: string, candidate: string): boolean {
+  const relative = path.relative(realBase, candidate);
+  return relative === "" || !(relative.startsWith("..") || path.isAbsolute(relative));
+}
+
 /** Resolves a run's effective workspace; an explicit cwd must stay inside the trusted base directory. */
 export async function resolveStepCwd(
   cwdRequest: string | undefined,
@@ -402,8 +408,7 @@ export async function resolveStepCwd(
   const candidate = path.resolve(base, cwdRequest);
   const real = await realpathDirectory(candidate, "Workflow workspace");
   const realBase = await realpath(base);
-  const relative = path.relative(realBase, real);
-  if (relative !== "" && (relative.startsWith("..") || path.isAbsolute(relative)))
+  if (!isWithinTrustedBase(realBase, real))
     throw new RunFailure(
       "unauthorized",
       "Workflow step workspace escapes the trusted base directory",
