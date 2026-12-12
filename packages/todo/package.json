@@ -39,7 +39,8 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
-    "test": "node test-todo.mjs"
+    "test": "pnpm build && node test-todo.mjs",
+    "lint": "biome ci"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

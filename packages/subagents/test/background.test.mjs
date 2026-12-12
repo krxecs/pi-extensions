@@ -1,6 +1,15 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -254,6 +263,19 @@ test("a predeclared workflow journals intent and keeps full results out of statu
     );
     expect(journal.attempts[0].intentAt).toBeTruthy();
     expect(journal.attempts[0].state).toBe("succeeded_observed");
+
+    // execute() persists its final journal write after the drivers settle and releases the
+    // lease strictly afterwards. Rewinding before that release lets the controller's final
+    // write overwrite the surgery, so recovery would honestly report the completed run
+    // instead of the simulated crash window.
+    let released = false;
+    for (let i = 0; i < 500 && !released; i++) {
+      released = (await readdir(path.join(f.directory, ".pixt", "workflows"))).some(
+        (name) => name.startsWith(`${id}.lease.`) && name.endsWith(".released"),
+      );
+      if (!released) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(released).toBe(true);
 
     // Simulate restart after durable dispatch intent but before terminal observation.
     journal.state = "active";
@@ -1105,6 +1127,11 @@ test("real Pi acknowledges a running steer without equating it with delivery", {
     const { id } = (
       await h.call("subagent", { profile: "coding", prompt: "first", foreground: false })
     ).details;
+    // Boot the child before steering: on loaded runners the RPC session starts
+    // slower than the steer budget alone allows.
+    for (let i = 0; i < 200 && !h.events.some((e) => e.value.phase === "running"); i++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(h.events.some((e) => e.value.phase === "running")).toBe(true);
     let response;
     for (let i = 0; i < 80; i++) {
       response = await h.call("steer_subagent", { id, message: "second" });

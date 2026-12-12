@@ -9,7 +9,8 @@ This is a pnpm workspace of Pi extensions. Each package under `packages/*` loads
 - Keep Pi SDK packages and `typebox` as peers. The package's `tsdown.config.ts` must exclude them from bundling.
 - Extend `tsconfig.base.json` in package TypeScript configs. Keep Pi SDK devDependency pins aligned with `pnpm-workspace.yaml` release-age exclusions when changing versions.
 - Follow `biome.json` for formatting, linting, and imports. Do not introduce another formatter.
-- Check package scripts and the root `package.json` for available commands. Run `pnpm lint:ci`, `pnpm typecheck`, and `pnpm build` before handing off code changes.
+- Judgement-call coding conventions that no linter can enforce live in `CODING_STANDARDS.md`; read it before reviewing or settling a style dispute.
+- Check package scripts and the root `package.json` for available commands. Run `pnpm lint:ci`, `pnpm typecheck`, `pnpm build`, and `pnpm test` before handing off code changes. Run each gate unpiped; piping through `tail` or `grep` masks its exit status.
 - When registering extension packages locally, run `pnpm setup` to add them to Pi's settings, then use `/reload` in Pi.
 - Publish through the repository's release workflow rather than running a manual publish command.
 
