@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Value } from "typebox/value";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { expectPiDifferential } from "./differential.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 async function project(status = 200) {
@@ -84,7 +85,7 @@ function harness(profile, config = {}) {
     events: {
       on() {},
       emit(channel, value) {
-        events.push({ channel, value });
+        events.push({ name: channel, value });
       },
     },
   });
@@ -143,10 +144,8 @@ for (const [status, expected] of [
       );
       if (expected === "completed") expect(result.details.outcome.result).toBe("FOREGROUND_OK");
       if (status === "tool_error") expect(fixture.requests).toBe(2);
-      const runEvents = host.events.filter(({ channel }) =>
-        channel.startsWith("multiagent:v1:run:"),
-      );
-      expect(runEvents.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
+      const runEvents = host.events.filter(({ name }) => name.startsWith("multiagent:v1:run:"));
+      expect(runEvents.filter(({ name }) => name.endsWith(":terminal"))).toHaveLength(1);
       expect(runEvents.map(({ value }) => value.sequence)).toStrictEqual(
         runEvents.map((_, index) => index + 1),
       );
@@ -159,6 +158,17 @@ for (const [status, expected] of [
             .map(({ value }) => value.phase),
         ).toEqual(["tool_start", "tool_update", "tool_end"]);
       }
+      if (expected === "failed")
+        expectPiDifferential(
+          "failure",
+          host.events,
+          {
+            status: result.details.status,
+            outcomeKind: result.details.outcome.kind,
+            errorCode: result.details.outcome.error?.code,
+          },
+          { evidencePin: "observed" },
+        );
     } finally {
       await fixture.close();
     }
@@ -382,9 +392,7 @@ for (const [name, script, expectedKind, expectedCode] of [
       expect(result.details.outcome.error?.code ?? null).toBe(expectedCode);
       if (expectedKind === "observed" && expectedCode === null)
         expect(result.details.outcome.result).toBe("OK");
-      expect(
-        fixture.host.events.filter(({ channel }) => channel.endsWith(":terminal")),
-      ).toHaveLength(1);
+      expect(fixture.host.events.filter(({ name }) => name.endsWith(":terminal"))).toHaveLength(1);
     } finally {
       await fixture.close();
     }
@@ -512,9 +520,9 @@ test("many short JSONL records are parsed without an aggregate record limit", {
     const result = await fixture.host.run();
     expect(result.details.outcome.kind).toBe("observed");
     expect(result.details.outcome.result).toBe("OK");
-    expect(
-      fixture.host.events.filter(({ channel }) => channel.endsWith(":update")).length <= 65,
-    ).toBe(true);
+    expect(fixture.host.events.filter(({ name }) => name.endsWith(":update")).length <= 65).toBe(
+      true,
+    );
   } finally {
     await fixture.close();
   }
@@ -528,7 +536,7 @@ test("real Pi CLI startup failure reports one observed terminal", { timeout: 100
     expect(result.details.status).toBe("failed");
     expect(result.details.outcome.kind).toBe("observed");
     expect(result.details.outcome.error.code).toBe("startup_failed");
-    expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
+    expect(host.events.filter(({ name }) => name.endsWith(":terminal"))).toHaveLength(1);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -553,7 +561,7 @@ for (const method of ["confirm", "select", "input", "editor"]) {
       const result = await host.run({ profile: "coding", prompt: "/ask" });
       expect(result.details.status).toBe("failed");
       expect(result.details.outcome.error.code).toBe("ui_blocked");
-      expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
+      expect(host.events.filter(({ name }) => name.endsWith(":terminal"))).toHaveLength(1);
     } finally {
       await fixture.close();
     }
@@ -627,7 +635,7 @@ for (const fault of ["crash", "malformed", "truncated", "stdout_loss", "pending"
       const result = await host.run();
       expect(result.details.outcome.kind).toBe(fault === "pending" ? "observed" : "uncertain");
       expect(result.details.outcome.error.code).toBe("transport_lost");
-      expect(host.events.filter(({ channel }) => channel.endsWith(":terminal"))).toHaveLength(1);
+      expect(host.events.filter(({ name }) => name.endsWith(":terminal"))).toHaveLength(1);
     } finally {
       await fixture.close();
     }

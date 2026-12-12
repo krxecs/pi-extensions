@@ -50,6 +50,7 @@ if (mode === "spawn") {
       ctx,
     );
   const id = started.details.id;
+  let status;
   for (let i = 0; i < 200; i++) {
     const active = manager
       .getEntries()
@@ -59,12 +60,15 @@ if (mode === "spawn") {
           entry.customType === "pixt-subagents:child-record:v1" &&
           entry.data?.id === id,
       );
-    if (active?.data.status === "running") break;
+    status = active?.data.status;
+    if (status === "running") break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+  if (status !== "running") throw new Error(`Active record was not persisted: ${status}`);
   console.log(
     JSON.stringify({
       id,
+      status,
       sessionId: manager.getSessionId(),
       sessionFile: manager.getSessionFile(),
     }),
@@ -88,6 +92,11 @@ if (mode === "spawn") {
     )?.value?.result;
   }
   console.log(
-    JSON.stringify({ sessionId: manager.getSessionId(), details: result.details, resume }),
+    JSON.stringify({
+      sessionId: manager.getSessionId(),
+      details: result.details,
+      resume,
+      referenceEvents: emitted.filter((event) => event.name.startsWith("subagents:")),
+    }),
   );
 }

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
+import { expectPiDifferential } from "./differential.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 
 async function fixture(delayMs = 0) {
@@ -185,6 +186,10 @@ test("real Pi background child retains its outcome; wait timeout never cancels i
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
     expect(result.details.timedOut).toBe(false);
     expect(result.details.records[0].outcome.result).toBe("BACKGROUND_OK");
+    expectPiDifferential("success", h.events, {
+      status: result.details.records[0].status,
+      outcomeKind: result.details.records[0].outcome.kind,
+    });
     expect((await h.bus("getRecord", { id })).result.outcome.kind).toBe("observed");
     expect(h.events.filter((event) => event.name === "multiagent:v1:run:terminal")).toHaveLength(1);
     expect(
@@ -220,11 +225,17 @@ test("a separate Pi host process restores records and isolates a switched sessio
       started.sessionFile,
       started.id,
     );
+    expect(started.status).toBe("running");
     expect(restored.sessionId).toBe(started.sessionId);
     expect(restored.details.records[0].status).toBe("interrupted");
     expect(restored.details.records[0].outcome.kind).toBe("uncertain");
     expect(restored.resume.kind).toBe("refused");
     expect(restored.resume.reason).toMatch(/Ephemeral RPC session cannot be restored/);
+    expectPiDifferential("restart", restored.referenceEvents, {
+      status: restored.details.records[0].status,
+      outcomeKind: restored.details.records[0].outcome.kind,
+      resumeKind: restored.resume.kind,
+    });
 
     const isolated = await runProcessHost(
       "isolate",
@@ -242,6 +253,69 @@ test("a separate Pi host process restores records and isolates a switched sessio
       parentProcess.child.kill("SIGKILL");
       await exited;
     }
+    await f.close();
+  }
+});
+
+test("restore selects the latest entry by identity and degrades a malformed outcome", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const entry = (data) => ({
+      type: "custom",
+      customType: "pixt-subagents:child-record:v1",
+      data,
+    });
+    const base = {
+      profile: "coding",
+      parentSessionId: "parent-1",
+      restoration: { eligible: false, reason: "fixture" },
+      locator: { cwd: f.directory },
+    };
+    const recent = (msAgo) => new Date(Date.now() - msAgo).toISOString();
+    const h = host(
+      { cwd: f.directory, env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir }, args },
+      {},
+      [
+        entry({
+          ...base,
+          id: "identity",
+          status: "running",
+          createdAt: recent(5000),
+          updatedAt: recent(5000),
+        }),
+        entry({
+          ...base,
+          id: "identity",
+          status: "completed",
+          createdAt: recent(5000),
+          updatedAt: recent(1000),
+          outcome: { kind: "bogus", error: { code: "invalid_request", message: "m" } },
+        }),
+        entry({
+          ...base,
+          id: "unknown-code",
+          status: "completed",
+          createdAt: recent(5000),
+          updatedAt: recent(1000),
+          outcome: { kind: "observed", error: { code: "not_a_real_code", message: "m" } },
+        }),
+      ],
+    );
+    // The newer entry wins by identity even when its outcome is malformed: a
+    // structurally valid terminal record must not lose to an older active one,
+    // which restore would convert to interrupted and silently resurrect.
+    const identity = await h.bus("getRecord", { id: "identity" });
+    expect(identity.result?.status, JSON.stringify(identity)).toBe("completed");
+    expect(identity.result?.outcome).toBeUndefined();
+    // Error codes outside the closed set fail validation explicitly, so the
+    // record restores with its outcome dropped instead of carrying a code the
+    // Outcome type says cannot exist.
+    const unknownCode = await h.bus("getRecord", { id: "unknown-code" });
+    expect(unknownCode.result?.status).toBe("completed");
+    expect(unknownCode.result?.outcome).toBeUndefined();
+  } finally {
     await f.close();
   }
 });
@@ -434,6 +508,14 @@ test("real Pi acknowledges a running steer without equating it with delivery", {
       }),
     ).toBe(true);
     expect(h.events.some((e) => e.value.phase === "steer_accepted")).toBe(true);
+    expectPiDifferential(
+      "steer",
+      h.events,
+      {
+        piAccepted: response.details.accepted,
+      },
+      { steerOutcome: "accepted" },
+    );
     const result = await h.call("get_subagent_result", { id, timeoutMs: 10000 });
     expect(result.details.timedOut).toBe(false);
     expect(h.events.filter((e) => e.name === "multiagent:v1:run:terminal")).toHaveLength(1);
@@ -463,6 +545,10 @@ test("real Pi abort after prompt acceptance leaves an uncertain stopped record",
     expect(result.details.timedOut).toBe(false);
     expect(result.details.records[0].status).toBe("stopped");
     expect(result.details.records[0].outcome.kind).toBe("uncertain");
+    expectPiDifferential("abort", h.events, {
+      status: result.details.records[0].status,
+      outcomeKind: result.details.records[0].outcome.kind,
+    });
   } finally {
     await f.close();
   }

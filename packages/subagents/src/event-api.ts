@@ -9,7 +9,7 @@ import {
   type Reply,
   requestEnvelope,
   runError,
-  validateJSON,
+  validateJsonPayload,
   validateSpawn,
 } from "./contract.js";
 import { type Config, RunFailure, type RunService } from "./service.js";
@@ -55,7 +55,7 @@ function dispatch(
     }
     case "wait": {
       const { ids, timeoutMs } = checked(methodParams.wait, params);
-      return service.wait(session, ids, timeoutMs);
+      return service.wait(session, ids, { timeoutMs });
     }
   }
 }
@@ -104,8 +104,7 @@ export function subscribeRequests(
     if (ids.has(requestId)) return;
     ids.add(requestId);
     try {
-      validateJSON(input);
-      const envelope = checked(requestEnvelope, input);
+      const envelope = validateJsonPayload(requestEnvelope, input);
       if (envelope.version !== 1)
         throw new RunFailure("unsupported_version", "Unsupported contract version");
       if (!Object.hasOwn(methodParams, method))

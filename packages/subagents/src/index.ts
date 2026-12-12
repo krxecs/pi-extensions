@@ -1,13 +1,14 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-  checked,
   methodParams,
   resultToolParams,
   runError,
   spawnToolParams,
   steerToolParams,
-  validateJSON,
+  validateJsonPayload,
+  validateToolResult,
   validateToolSpawn,
+  validateToolSteer,
 } from "./contract.js";
 import { claimRequestBus, subscribeRequests } from "./event-api.js";
 import { publishFacade } from "./facade.js";
@@ -15,6 +16,7 @@ import {
   type ChildRecord,
   type Config,
   DEFAULT_DIRECT_RECORD_TTL_MS,
+  MAX_TIMEOUT_MS,
   RunFailure,
   RunService,
 } from "./service.js";
@@ -23,7 +25,7 @@ export type { Method, MethodResults, Params, Reply, Request, ResumeResult } from
 export type { ResumeOptions, SpawnOptions, SubagentRecord, SubagentsService } from "./facade.js";
 export { getSubagentsService } from "./facade.js";
 export type { ChildRecord, RunTerminal, RunUpdate } from "./service.js";
-export { RunFailure } from "./service.js";
+export { RunFailure, VERIFIED_REFERENCE_CHANNELS } from "./service.js";
 export type { RawPiRpc, RunError, RunErrorCode } from "./transport.js";
 export type ForegroundConfig = Config;
 
@@ -53,7 +55,6 @@ function registerTools(
     parameters: spawnToolParams,
     execute(_callId, input, signal, onUpdate, ctx) {
       return toolResult(async () => {
-        validateJSON(input);
         const params = validateToolSpawn(input);
         const parent = session(ctx);
         const spawned = service.spawn(
@@ -93,15 +94,8 @@ function registerTools(
     parameters: resultToolParams,
     execute(_id, input, signal, _onUpdate, ctx) {
       return toolResult(() => {
-        validateJSON(input);
-        const params = checked(resultToolParams, input);
-        const parent = session(ctx);
-        if ("agent_id" in params) {
-          if (!params.wait) return service.wait(parent, [params.agent_id], 0, signal);
-          const timeout = params.timeout === undefined ? null : Math.ceil(params.timeout * 1000);
-          return service.wait(parent, [params.agent_id], timeout, signal);
-        }
-        return service.wait(parent, [params.id], params.timeoutMs ?? 0, signal);
+        const { id, timeoutMs } = validateToolResult(input);
+        return service.wait(session(ctx), [id], { timeoutMs, signal });
       });
     },
   });
@@ -112,10 +106,8 @@ function registerTools(
     parameters: steerToolParams,
     execute(_id, input, _signal, _onUpdate, ctx) {
       return toolResult(() => {
-        validateJSON(input);
-        const params = checked(steerToolParams, input);
-        const id = "agent_id" in params ? params.agent_id : params.id;
-        return service.steer(session(ctx), id, params.message);
+        const { id, message } = validateToolSteer(input);
+        return service.steer(session(ctx), id, message);
       });
     },
   });
@@ -125,10 +117,9 @@ function registerTools(
     description: "Request cancellation of a child.",
     parameters: methodParams.abort,
     execute(_id, input, _signal, _onUpdate, ctx) {
-      return toolResult(() => {
-        validateJSON(input);
-        return service.abort(session(ctx), checked(methodParams.abort, input).id);
-      });
+      return toolResult(() =>
+        service.abort(session(ctx), validateJsonPayload(methodParams.abort, input).id),
+      );
     },
   });
 }
@@ -141,7 +132,7 @@ export function createSubagentsExtension(config: Config) {
   const directRecordTtlMs = config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS;
   if (!Number.isSafeInteger(childSlots) || childSlots < 1 || childSlots > 64)
     throw new Error("Invalid child slot limit");
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000)
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS)
     throw new Error("Invalid child deadline");
   if (!Number.isSafeInteger(abortGraceMs) || abortGraceMs < 1 || abortGraceMs > 60_000)
     throw new Error("Invalid abort grace");
@@ -166,6 +157,10 @@ export function createSubagentsExtension(config: Config) {
         });
       return id;
     };
+    // Tools resolve the parent from their own call context; the request bus and
+    // facade resolve the cached active session (parent below). The two can only
+    // diverge when a tool executes outside the active session, which Pi does not
+    // do: tool calls are dispatched by the session whose runtime issued them.
     const parent = () => {
       try {
         if (active && active.ctx.sessionManager.getSessionId() === active.id) return active;

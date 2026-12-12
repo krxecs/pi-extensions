@@ -1,12 +1,14 @@
 import {
   checked,
   emptyParams,
+  facadeSpawnRejects,
   methodParams,
   type ResumeResult,
   rejectOptions,
   validateJSON,
   validateSpawn,
 } from "./contract.js";
+import { isObjectLike } from "./object.js";
 import { type ChildRecord, RunFailure, type RunService } from "./service.js";
 
 export type SpawnOptions = {
@@ -38,6 +40,13 @@ const slot = Symbol.for("@gotgenes/pi-subagents:service");
 // Pi loads the source extension separately from consumers importing the built entry.
 const ownSlot = Symbol.for("@pixt/subagents:direct-v1:services");
 const globals = globalThis as Record<symbol, unknown>;
+
+// Shape-check untrusted options payloads before key screening; every facade
+// method rejects forbidden keys before spending the JSON budget on them.
+const checkedOptions = (options: unknown, message: string): Record<string, unknown> => {
+  if (!isObjectLike(options)) throw new RunFailure("invalid_request", message);
+  return options;
+};
 const registry = () =>
   Object.getOwnPropertyDescriptor(globals, ownSlot)?.value as Set<SubagentsService> | undefined;
 export function getSubagentsService(): SubagentsService | undefined {
@@ -51,23 +60,12 @@ export function publishFacade(runs: RunService, parent: () => string) {
     implementation: "@pixt/subagents",
     contractVersion: 1,
     spawn(profile, prompt, options = {}) {
-      validateJSON(options);
-      if (
-        !options ||
-        typeof options !== "object" ||
-        Array.isArray(options) ||
-        Object.hasOwn(options, "profile") ||
-        Object.hasOwn(options, "prompt")
-      )
+      const opts = checkedOptions(options, "Invalid spawn options");
+      if (Object.hasOwn(opts, "profile") || Object.hasOwn(opts, "prompt"))
         throw new RunFailure("invalid_request", "Invalid spawn options");
-      rejectOptions(options, [
-        "model",
-        "thinkingLevel",
-        "maxTurns",
-        "inheritContext",
-        "bypassQueue",
-      ]);
-      validateSpawn({ ...options, profile, prompt });
+      rejectOptions(opts, facadeSpawnRejects);
+      validateJSON(opts);
+      validateSpawn({ ...opts, profile, prompt });
       return runs.spawn(parent(), profile, prompt).id;
     },
     getRecord(id) {
@@ -96,11 +94,10 @@ export function publishFacade(runs: RunService, parent: () => string) {
       }
     },
     async resume(id, prompt, options = {}) {
-      if (!options || typeof options !== "object" || Array.isArray(options))
-        throw new RunFailure("invalid_request", "Invalid resume options");
-      rejectOptions(options, ["claimOutcome", "signal"]);
-      validateJSON(options);
-      checked(emptyParams, options);
+      const opts = checkedOptions(options, "Invalid resume options");
+      rejectOptions(opts, ["claimOutcome", "signal"]);
+      validateJSON(opts);
+      checked(emptyParams, opts);
       checked(methodParams.resume, { id, prompt });
       const session = parent();
       const reason = unlessMissing(() => runs.resumeRefusal(session, id)) ?? "unknown-agent";

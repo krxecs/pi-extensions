@@ -1,15 +1,27 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isObjectLike } from "./object.js";
 import {
   type ChildControl,
   type Outcome,
   type Profile,
   type Progress,
   type RawPiRpc,
+  RUN_ERROR_CODES,
   type RunError,
   runChild,
 } from "./transport.js";
+
+// One-hour ceiling shared by wait timeouts and per-child deadlines.
+export const MAX_TIMEOUT_MS = 3_600_000;
+// Maximum prompt and steer message length, shared by tool schemas and runtime checks.
+export const MAX_TEXT_LENGTH = 65_536;
+// JSON payload budget for bus and tool arguments, in bytes.
+export const JSON_BUDGET_BYTES = 512 * 1024;
+// Channels proven exact against the pinned reference. Promotion requires a
+// matching live trace (fixture.verifiedChannels); until then nothing is claimed.
+export const VERIFIED_REFERENCE_CHANNELS: readonly string[] = Object.freeze<string[]>([]);
 
 export type ChildRecord = {
   id: string;
@@ -22,24 +34,34 @@ export type ChildRecord = {
   outcome?: Outcome;
 };
 type StoredRecord = ChildRecord & { locator: { cwd: string; cliPath?: string } };
-const snapshot = ({
-  id,
-  profile,
-  parentSessionId,
-  status,
-  createdAt,
-  updatedAt,
-  restoration,
-  outcome,
-}: StoredRecord): ChildRecord => ({
-  id,
-  profile,
-  parentSessionId,
-  status,
-  createdAt,
-  updatedAt,
-  restoration: { eligible: false, reason: restoration.reason },
-  ...(outcome ? { outcome: structuredClone(outcome) } : {}),
+type StoredRecordCandidate = Omit<StoredRecord, "outcome"> & { outcome?: unknown };
+// Project the outcome at the exposure boundary: only the known Outcome and
+// RunError fields are copied, so additive nested keys written by a newer
+// version cannot flow into snapshots or replies. error.details stays open as
+// the payload channel it is.
+const snapshotError = (error: RunError) => ({
+  code: error.code,
+  message: error.message,
+  ...(error.details === undefined ? {} : { details: structuredClone(error.details) }),
+});
+const snapshotOutcome = (outcome: Outcome): Outcome => ({
+  kind: outcome.kind,
+  ...(outcome.result === undefined ? {} : { result: outcome.result }),
+  ...(outcome.error === undefined ? {} : { error: snapshotError(outcome.error) }),
+});
+// Explicit projection: a restored record may carry additive keys written by a
+// newer version, and they must never flow into snapshots or replies. Only the
+// public ChildRecord fields (plus the derived restoration and outcome) are
+// copied, so the record contract cannot drift into public replies.
+const snapshot = (record: StoredRecord): ChildRecord => ({
+  id: record.id,
+  profile: record.profile,
+  parentSessionId: record.parentSessionId,
+  status: record.status,
+  createdAt: record.createdAt,
+  updatedAt: record.updatedAt,
+  restoration: { eligible: false, reason: record.restoration.reason },
+  ...(record.outcome ? { outcome: snapshotOutcome(record.outcome) } : {}),
 });
 
 type RunEventBase = {
@@ -59,7 +81,7 @@ export type RunTerminal = RunEventBase & {
   status: "completed" | "failed" | "stopped";
   result?: string;
   error?: RunError;
-  capabilities: { referenceEvents: readonly [] };
+  capabilities: { referenceEvents: readonly string[] };
 };
 
 export type Config = {
@@ -89,9 +111,32 @@ type SessionStore = {
   getEntries(): Array<{ type?: string; customType?: string; data?: unknown }>;
   appendCustomEntry(customType: string, data?: unknown): string;
 };
-const isChildRecord = (value: unknown): value is StoredRecord => {
+// Validate the nested outcome at the restore boundary: a malformed terminal
+// result must not reach public records or replies. The error code is checked
+// against RUN_ERROR_CODES — the same list that defines RunErrorCode — so a
+// stored code outside the closed set fails explicitly instead of narrowing
+// into a variant the type says cannot exist.
+const isOutcome = (value: unknown): value is Outcome => {
+  if (!isObjectLike(value)) return false;
+  if (value.kind !== "observed" && value.kind !== "uncertain") return false;
+  if (value.result !== undefined && typeof value.result !== "string") return false;
+  if (value.error === undefined) return true;
+  const error = value.error;
+  return (
+    isObjectLike(error) &&
+    typeof error.code === "string" &&
+    (RUN_ERROR_CODES as readonly string[]).includes(error.code) &&
+    typeof error.message === "string" &&
+    (error.details === undefined || isObjectLike(error.details))
+  );
+};
+// Structural-only guard used to select the latest entry per id. The nested
+// outcome is validated after selection, so a malformed outcome on a newer
+// entry cannot let an older entry win. Additive keys are tolerated so records
+// written by a newer version stay restorable; snapshot() projects them away.
+const isChildRecordShape = (value: unknown): value is StoredRecordCandidate => {
   if (!value || typeof value !== "object") return false;
-  const record = value as Partial<StoredRecord>;
+  const record = value as Partial<StoredRecordCandidate>;
   return (
     typeof record.id === "string" &&
     typeof record.profile === "string" &&
@@ -125,17 +170,21 @@ export class RunService {
     this.stores.set(sessionId, store);
     if (this.loaded.has(sessionId)) return;
     this.loaded.add(sessionId);
-    const latest = new Map<string, StoredRecord>();
+    const latest = new Map<string, StoredRecordCandidate>();
     const cutoff = Date.now() - (this.config.directRecordTtlMs ?? DEFAULT_DIRECT_RECORD_TTL_MS);
     for (const entry of store.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== RECORD_ENTRY) continue;
       const record = entry.data;
-      if (!isChildRecord(record) || record.parentSessionId !== sessionId) continue;
+      if (!isChildRecordShape(record) || record.parentSessionId !== sessionId) continue;
       latest.set(record.id, record);
     }
     for (const source of latest.values()) {
       if (Date.parse(source.updatedAt) < cutoff) continue;
-      const record = { ...source };
+      // The winner was chosen by identity before outcome validation, so a
+      // malformed outcome degrades to no outcome instead of letting an older
+      // entry resurface; active records get a fresh outcome below either way.
+      const { outcome, ...fields } = { ...source };
+      const record: StoredRecord = isOutcome(outcome) ? { ...fields, outcome } : fields;
       if (isActive(record)) {
         record.status = "interrupted";
         record.outcome = {
@@ -223,7 +272,8 @@ export class RunService {
       ? this.config.profiles[profileName]
       : undefined;
     if (!profile) throw new RunFailure("invalid_request", "Unknown profile");
-    if (!prompt || prompt.length > 65536) throw new RunFailure("invalid_request", "Invalid prompt");
+    if (!prompt || prompt.length > MAX_TEXT_LENGTH)
+      throw new RunFailure("invalid_request", "Invalid prompt");
     if (this.active >= (this.config.childSlots ?? 4))
       throw new RunFailure("capacity_exceeded", "All child slots are occupied");
     const now = new Date().toISOString();
@@ -239,13 +289,20 @@ export class RunService {
     };
     const controller = new AbortController();
     let sequence = 0;
-    const update = (phase: RunUpdate["phase"], text?: string, raw?: RawPiRpc) => {
+    const nextEventBase = () => ({
+      version: 1 as const,
+      id: record.id,
+      parentSessionId: sessionId,
+      transport: "pi-rpc" as const,
+      sequence: ++sequence,
+    });
+    const update = ({
+      phase,
+      text,
+      raw,
+    }: Progress | { phase: "starting"; text?: string; raw?: RawPiRpc }) => {
       this.pi.events.emit("multiagent:v1:run:update", {
-        version: 1,
-        id: record.id,
-        parentSessionId: sessionId,
-        transport: "pi-rpc",
-        sequence: ++sequence,
+        ...nextEventBase(),
         phase,
         ...(text ? { progress: text } : {}),
         ...(raw ? { raw } : {}),
@@ -266,13 +323,13 @@ export class RunService {
         if (record.status === "starting") record.status = "running";
         record.updatedAt = new Date().toISOString();
         this.persist(sessionId, record);
-        update("starting");
+        update({ phase: "starting" });
         record.outcome = await runChild(
           profile,
           prompt,
           this.config.timeoutMs ?? 600_000,
           controller.signal,
-          ({ phase, text, raw }) => update(phase, text, raw),
+          update,
           (control) => {
             run.control = control;
           },
@@ -303,16 +360,12 @@ export class RunService {
           };
         }
         this.pi.events.emit("multiagent:v1:run:terminal", {
-          version: 1,
-          id: record.id,
-          parentSessionId: sessionId,
-          transport: "pi-rpc",
-          sequence: ++sequence,
+          ...nextEventBase(),
           phase: "terminal",
           status,
           ...(record.outcome?.result !== undefined ? { result: record.outcome.result } : {}),
           ...(record.outcome?.error ? { error: structuredClone(record.outcome.error) } : {}),
-          capabilities: { referenceEvents: [] },
+          capabilities: { referenceEvents: VERIFIED_REFERENCE_CHANNELS },
         } satisfies RunTerminal);
       }
     });
@@ -326,18 +379,18 @@ export class RunService {
   async wait(
     sessionId: string,
     ids?: string[],
-    timeoutMs: number | null = 30_000,
-    signal?: AbortSignal,
+    { timeoutMs = 30_000, signal }: { timeoutMs?: number | null; signal?: AbortSignal } = {},
   ) {
     if (
       timeoutMs !== null &&
-      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 3_600_000)
+      (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_TIMEOUT_MS)
     )
       throw new RunFailure("invalid_request", "Invalid wait timeout");
     const selected =
       ids?.map((id) => this.entry(sessionId, id)) ??
       this.listAgents(sessionId).map(({ id }) => this.entry(sessionId, id));
-    if (signal?.aborted) throw new RunFailure("invalid_state", "Result wait cancelled");
+    const cancelled = () => new RunFailure("invalid_state", "Result wait cancelled");
+    if (signal?.aborted) throw cancelled();
     if (selected.every(({ record }) => !isActive(record)))
       return { timedOut: false, records: selected.map(({ record }) => snapshot(record)) };
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -345,7 +398,7 @@ export class RunService {
     const waitLimit = new Promise<true>((resolve, reject) => {
       if (timeoutMs !== null) timer = setTimeout(() => resolve(true), timeoutMs);
       if (signal) {
-        cancel = () => reject(new RunFailure("invalid_state", "Result wait cancelled"));
+        cancel = () => reject(cancelled());
         signal.addEventListener("abort", cancel, { once: true });
       }
     });
@@ -362,7 +415,7 @@ export class RunService {
   }
   async steer(sessionId: string, id: string, message: string) {
     const run = this.entry(sessionId, id);
-    if (!message || message.length > 65536)
+    if (!message || message.length > MAX_TEXT_LENGTH)
       throw new RunFailure("invalid_request", "Invalid steer message");
     if (run.record.status !== "running" || !run.control)
       throw new RunFailure("invalid_state", "Child is not running");

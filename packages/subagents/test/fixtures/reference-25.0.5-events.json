@@ -1,0 +1,546 @@
+{
+  "reference": "@gotgenes/pi-subagents",
+  "version": "25.0.5",
+  "source": [
+    "src/observation/subagent-events-observer.ts",
+    "src/tools/steer-tool.ts",
+    "src/handlers/lifecycle.ts",
+    "src/lifecycle/child-lifecycle.ts",
+    "src/tools/agent-tool.ts",
+    "src/tools/get-result-tool.ts",
+    "src/settings.ts"
+  ],
+  "verifiedChannels": [],
+  "notEmitted": [
+    {
+      "channel": "subagents:created",
+      "payload": {
+        "fields": {
+          "id": "string",
+          "type": "string",
+          "description": "string",
+          "isBackground": "boolean"
+        },
+        "meaning": "agent record created before limiter admission"
+      },
+      "gap": "Pi admission is reported after slot admission; no equivalent pre-admission event."
+    },
+    {
+      "channel": "subagents:started",
+      "payload": {
+        "fields": { "id": "string", "type": "string", "description": "string" },
+        "meaning": "initial agent run started"
+      },
+      "gap": "Pi emits native starting/running updates with different keys and admission timing."
+    },
+    {
+      "channel": "subagents:steered",
+      "payload": {
+        "fields": { "id": "string", "message": "string" },
+        "meaning": "steer accepted by reference session"
+      },
+      "gap": "Pi reports RPC acceptance only; it cannot prove delivery or match reference session semantics."
+    },
+    {
+      "channel": "subagents:completed",
+      "payload": {
+        "fields": {
+          "id": "string",
+          "type": "string",
+          "description": "string",
+          "result": "string|undefined",
+          "error": "string|undefined",
+          "status": "SubagentStatus",
+          "turnBudget": "object|undefined",
+          "toolUses": "number",
+          "durationMs": "number",
+          "tokens": "{input:number,output:number,total:number}|undefined"
+        },
+        "meaning": "initial run finished with status 'completed'; stopped, aborted, and errored runs are announced on subagents:failed"
+      },
+      "gap": "Pi terminal records and outcomes have different shape; usage and reference status are absent."
+    },
+    {
+      "channel": "subagents:failed",
+      "payload": {
+        "fields": {
+          "id": "string",
+          "type": "string",
+          "description": "string",
+          "result": "string|undefined",
+          "error": "string|undefined",
+          "status": "SubagentStatus",
+          "turnBudget": "object|undefined",
+          "toolUses": "number",
+          "durationMs": "number",
+          "tokens": "{input:number,output:number,total:number}|undefined"
+        },
+        "meaning": "initial run finished with terminal error"
+      },
+      "gap": "Pi terminal records and outcomes have different shape; usage and reference status are absent."
+    },
+    {
+      "channel": "subagents:resuming",
+      "payload": {
+        "fields": { "id": "string", "type": "string", "description": "string" },
+        "meaning": "a settled agent begins another run"
+      },
+      "gap": "Resume is refused for ephemeral Pi RPC sessions."
+    },
+    {
+      "channel": "subagents:resumed",
+      "payload": {
+        "fields": {
+          "id": "string",
+          "type": "string",
+          "description": "string",
+          "result": "string|undefined",
+          "error": "string|undefined",
+          "status": "SubagentStatus",
+          "turnBudget": "object|undefined",
+          "toolUses": "number",
+          "durationMs": "number",
+          "tokens": "{input:number,output:number,total:number}|undefined"
+        },
+        "meaning": "resumed run finished; status and error distinguish outcome"
+      },
+      "gap": "Resume is refused; terminal payload and usage fields also differ."
+    },
+    {
+      "channel": "subagents:compacted",
+      "payload": {
+        "fields": {
+          "id": "string",
+          "type": "string",
+          "description": "string",
+          "reason": "string",
+          "tokensBefore": "number",
+          "compactionCount": "number"
+        },
+        "meaning": "reference child session compacted"
+      },
+      "gap": "No matching child-session compaction hook or accounting is exposed by Pi RPC."
+    },
+    {
+      "channel": "subagents:update",
+      "payload": {
+        "fields": {
+          "id": "string",
+          "type": "string",
+          "description": "string",
+          "message": "string"
+        },
+        "meaning": "reference child sent a parent update"
+      },
+      "gap": "Pi transport progress is not a child-to-parent message and has a different contract."
+    },
+    {
+      "channel": "subagents:settings_loaded",
+      "payload": {
+        "fields": { "settings": "SettingsSnapshot" },
+        "meaning": "reference settings loaded"
+      },
+      "gap": "Pi profiles are trusted host configuration, not the reference settings lifecycle."
+    },
+    {
+      "channel": "subagents:settings_changed",
+      "payload": {
+        "fields": { "settings": "SettingsSnapshot", "persisted": "boolean" },
+        "meaning": "reference settings changed"
+      },
+      "gap": "There is no equivalent runtime settings mutation API."
+    },
+    {
+      "channel": "subagents:child:spawning",
+      "payload": {
+        "fields": { "agentName": "string", "parentSessionId": "string?" },
+        "meaning": "child run announced before session creation"
+      },
+      "gap": "Pi RPC process events do not expose the reference child manager contract."
+    },
+    {
+      "channel": "subagents:child:session-created",
+      "payload": {
+        "fields": { "sessionId": "string", "parentSessionId": "string?" },
+        "meaning": "child session created immediately before extension binding"
+      },
+      "gap": "Pi child session identity is not exposed as a reference session lifecycle event."
+    },
+    {
+      "channel": "subagents:child:bound",
+      "payload": {
+        "fields": { "sessionId": "string", "parentSessionId": "string?" },
+        "meaning": "child extensions finished binding before first turn"
+      },
+      "gap": "No equivalent reference manager binding is observable."
+    },
+    {
+      "channel": "subagents:child:completed",
+      "payload": {
+        "fields": { "sessionDir": "string", "agentName": "string", "turnBudget": "object?" },
+        "meaning": "child prompt resolved, including stopped runs"
+      },
+      "gap": "Pi run settlement is not the reference child lifecycle completion."
+    },
+    {
+      "channel": "subagents:child:disposed",
+      "payload": {
+        "fields": { "sessionId": "string" },
+        "meaning": "child resources disposed; the runtime may defer disposal to a later retention sweep"
+      },
+      "gap": "Pi process cleanup does not expose the reference disposal event or payload."
+    }
+  ],
+  "requiredBeforeAnyFutureClaim": ["success", "failure", "abort", "steer", "restart"],
+  "comparisonCaveats": [
+    "the comparison is one-sided: reference traces pin reference payloads while piEvidence pins Pi channel and outcome facts, not payload equivalence",
+    "subagents:* and subagents:child:* interleaving is not pinned: the two streams come from separate emitters, so only intra-stream order is compared",
+    "lifecycle order for success, failure, and abort is determined by the reference runtime itself: those traces are captured by driving a real SubagentManager with a stubbed session factory, not by prescribing observer calls. steer and restart are single-event captures. No cross-implementation order comparison exists because Pi emits none of the reference channels",
+    "child-lifecycle traces are captured by driving the reference publisher directly with runtime-shaped inputs: payloads are pinned, but cross-event scheduling is not, since the reference runtime can retain a settled child until a later sweep and the timing of events such as disposal relative to completion may differ in a live run"
+  ],
+  "piEvidence": {
+    "success": { "status": "completed", "outcomeKind": "observed" },
+    "failure": {
+      "crashed": { "status": "failed", "outcomeKind": "uncertain", "errorCode": "transport_lost" },
+      "observed": { "status": "failed", "outcomeKind": "observed", "errorCode": "result_invalid" }
+    },
+    "abort": { "status": "stopped", "outcomeKind": "uncertain" },
+    "steer": {
+      "accepted": {
+        "referenceAccepted": true,
+        "piAccepted": true,
+        "piAcceptanceEvent": true
+      },
+      "rejected": {
+        "referenceAccepted": false,
+        "piAccepted": false,
+        "piAcceptanceEvent": false
+      }
+    },
+    "restart": { "status": "interrupted", "outcomeKind": "uncertain", "resumeKind": "refused" }
+  },
+  "referenceRejectedSteerEvents": [],
+  "channelTraces": {
+    "resume": {
+      "meaning": "a settled agent begins another run and terminates on the resumed channel",
+      "events": [
+        {
+          "channel": "subagents:resuming",
+          "data": { "id": "fixture-1", "type": "coding", "description": "fixture task" }
+        },
+        {
+          "channel": "subagents:resumed",
+          "data": {
+            "id": "fixture-1",
+            "type": "coding",
+            "description": "fixture task",
+            "result": "done",
+            "error": { "$undefined": true },
+            "status": "completed",
+            "turnBudget": { "$undefined": true },
+            "toolUses": 2,
+            "durationMs": 250,
+            "tokens": { "input": 11, "output": 7, "total": 20 }
+          }
+        }
+      ]
+    },
+    "update": {
+      "meaning": "a running child sends its parent a message",
+      "events": [
+        {
+          "channel": "subagents:update",
+          "data": {
+            "id": "fixture-1",
+            "type": "coding",
+            "description": "fixture task",
+            "message": "halfway there"
+          }
+        }
+      ]
+    },
+    "compacted": {
+      "meaning": "a child session compacts with reason, token count, and preserved counter",
+      "events": [
+        {
+          "channel": "subagents:compacted",
+          "data": {
+            "id": "fixture-1",
+            "type": "coding",
+            "description": "fixture task",
+            "reason": "threshold",
+            "tokensBefore": 150000,
+            "compactionCount": 1
+          }
+        }
+      ]
+    },
+    "settings": {
+      "meaning": "settings load from disk on empty directories, then a toggle persists a snapshot",
+      "events": [
+        { "channel": "subagents:settings_loaded", "data": { "settings": {} } },
+        {
+          "channel": "subagents:settings_changed",
+          "data": {
+            "settings": {
+              "maxConcurrent": 4,
+              "defaultMaxTurns": 0,
+              "wrapUpTurns": 2,
+              "consumedSessionRetentionMinutes": 10,
+              "unconsumedSessionRetentionMinutes": 720,
+              "abortAllOnInterrupt": true,
+              "midRunUpdates": false
+            },
+            "persisted": true
+          }
+        }
+      ]
+    },
+    "steerBuffered": {
+      "meaning": "a buffered steer emits the same steered event as a delivered steer",
+      "events": [
+        { "channel": "subagents:steered", "data": { "id": "fixture-1", "message": "queue it" } }
+      ]
+    }
+  },
+  "referenceTraces": {
+    "success": {
+      "meaning": "background agent created, initially started, then completed successfully",
+      "events": [
+        {
+          "channel": "subagents:created",
+          "data": {
+            "id": "<agent-id>",
+            "type": "coding",
+            "description": "fixture task",
+            "isBackground": true
+          }
+        },
+        {
+          "channel": "subagents:started",
+          "data": { "id": "<agent-id>", "type": "coding", "description": "fixture task" }
+        },
+        {
+          "channel": "subagents:completed",
+          "data": {
+            "id": "<agent-id>",
+            "type": "coding",
+            "description": "fixture task",
+            "result": "done",
+            "error": { "$undefined": true },
+            "status": "completed",
+            "turnBudget": { "used": 2, "phase": "within" },
+            "toolUses": 0,
+            "durationMs": "<duration-ms>",
+            "tokens": { "$undefined": true }
+          }
+        }
+      ],
+      "childEvents": [
+        {
+          "channel": "subagents:child:spawning",
+          "data": { "agentName": "coding", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:session-created",
+          "data": { "sessionId": "child-1", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:bound",
+          "data": { "sessionId": "child-1", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:completed",
+          "data": {
+            "sessionDir": "/tmp/child-1",
+            "agentName": "coding",
+            "turnBudget": { "used": 2, "phase": "within" }
+          }
+        },
+        { "channel": "subagents:child:disposed", "data": { "sessionId": "child-1" } }
+      ],
+      "piReferenceEvents": []
+    },
+    "failure": {
+      "meaning": "initial run ends in a terminal error",
+      "events": [
+        {
+          "channel": "subagents:created",
+          "data": {
+            "id": "<agent-id>",
+            "type": "coding",
+            "description": "fixture task",
+            "isBackground": true
+          }
+        },
+        {
+          "channel": "subagents:started",
+          "data": { "id": "<agent-id>", "type": "coding", "description": "fixture task" }
+        },
+        {
+          "channel": "subagents:failed",
+          "data": {
+            "id": "<agent-id>",
+            "type": "coding",
+            "description": "fixture task",
+            "result": { "$undefined": true },
+            "error": "fixture failure",
+            "status": "error",
+            "turnBudget": { "used": 2, "phase": "within" },
+            "toolUses": 0,
+            "durationMs": "<duration-ms>",
+            "tokens": { "$undefined": true }
+          }
+        }
+      ],
+      "childEvents": [
+        {
+          "channel": "subagents:child:spawning",
+          "data": { "agentName": "coding", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:session-created",
+          "data": { "sessionId": "child-1", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:bound",
+          "data": { "sessionId": "child-1", "parentSessionId": "parent-1" }
+        },
+        { "channel": "subagents:child:disposed", "data": { "sessionId": "child-1" } }
+      ],
+      "piReferenceEvents": []
+    },
+    "abort": {
+      "meaning": "an aborted run ends on the failed channel with stopped status and an empty result",
+      "events": [
+        {
+          "channel": "subagents:created",
+          "data": {
+            "id": "<agent-id>",
+            "type": "coding",
+            "description": "fixture task",
+            "isBackground": true
+          }
+        },
+        {
+          "channel": "subagents:started",
+          "data": { "id": "<agent-id>", "type": "coding", "description": "fixture task" }
+        },
+        {
+          "channel": "subagents:failed",
+          "data": {
+            "id": "<agent-id>",
+            "type": "coding",
+            "description": "fixture task",
+            "result": "",
+            "error": { "$undefined": true },
+            "status": "stopped",
+            "turnBudget": { "used": 2, "phase": "within" },
+            "toolUses": 0,
+            "durationMs": "<duration-ms>",
+            "tokens": { "$undefined": true }
+          }
+        }
+      ],
+      "childEvents": [
+        {
+          "channel": "subagents:child:spawning",
+          "data": { "agentName": "coding", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:session-created",
+          "data": { "sessionId": "child-1", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:bound",
+          "data": { "sessionId": "child-1", "parentSessionId": "parent-1" }
+        },
+        {
+          "channel": "subagents:child:completed",
+          "data": {
+            "sessionDir": "/tmp/child-1",
+            "agentName": "coding",
+            "turnBudget": { "used": 2, "phase": "within" }
+          }
+        },
+        { "channel": "subagents:child:disposed", "data": { "sessionId": "child-1" } }
+      ],
+      "piReferenceEvents": []
+    },
+    "steer": {
+      "meaning": "accepted delivered steering emits id and message",
+      "events": [
+        {
+          "channel": "subagents:steered",
+          "data": { "id": "fixture-1", "message": "change course" }
+        }
+      ],
+      "childEvents": [],
+      "piReferenceEvents": []
+    },
+    "restart": {
+      "meaning": "session start loads settings, then clears completed records without replaying lifecycle events",
+      "events": [{ "channel": "subagents:settings_loaded", "data": { "settings": {} } }],
+      "childEvents": [],
+      "piReferenceEvents": []
+    }
+  },
+  "toolArgumentGaps": {
+    "referenceSpawn": [
+      "subagent_type",
+      "prompt",
+      "description",
+      "model?",
+      "thinking?",
+      "max_turns?",
+      "run_in_background?",
+      "resume?",
+      "inherit_context?"
+    ],
+    "piSpawn": ["profile", "prompt", "description", "foreground"],
+    "referenceSpawnTypes": {
+      "subagent_type": "string",
+      "prompt": "string",
+      "description": "string",
+      "model": "string?",
+      "thinking": "string?",
+      "max_turns": "number?",
+      "run_in_background": "boolean?",
+      "resume": "string?",
+      "inherit_context": "boolean?"
+    },
+    "piSpawnTypes": {
+      "profile": "string",
+      "prompt": "string",
+      "description": "string?",
+      "foreground": "boolean?"
+    },
+    "referenceGetResult": ["agent_id", "wait?", "timeout?", "verbose?"],
+    "referenceGetResultTypes": {
+      "agent_id": "string",
+      "wait": "boolean?",
+      "verbose": "boolean?",
+      "timeout": "number?"
+    },
+    "referenceSteer": ["agent_id", "message"],
+    "referenceSteerTypes": { "agent_id": "string", "message": "string" },
+    "piOnlyArguments": ["profile", "foreground", "timeoutMs"],
+    "referenceOptionsNotSupported": [
+      "max_turns",
+      "model",
+      "thinking",
+      "resume",
+      "inherit_context",
+      "verbose"
+    ],
+    "notes": [
+      "timeout uses seconds on reference get_subagent_result and milliseconds on Pi get_subagent_result",
+      "Pi maps the reference run_in_background option to foreground (run_in_background !== true)",
+      "Pi caps the reference-shaped timeout at 3600 seconds (its wait limit); the reference accepts up to 2,147,483.647 seconds",
+      "Pi sets minLength to 1 and maxLength to 65536 (MAX_TEXT_LENGTH) for spawn prompts and steer messages in both argument shapes; the reference schemas impose no length bounds",
+      "Pi caps description at 1,024 characters in both spawn shapes; the reference schema accepts any length",
+      "reference agent definitions and resume behavior are not provided by Pi profiles",
+      "imports and service facade types are not drop-in compatible"
+    ]
+  }
+}

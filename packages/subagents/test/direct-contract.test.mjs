@@ -4,6 +4,11 @@ import { join } from "node:path";
 import * as pkg from "@pixt/subagents";
 import { Value } from "typebox/value";
 import { afterEach, expect, test } from "vitest";
+import {
+  expectPiDifferential,
+  differentialFixture as referenceFixture,
+  toolSchemaShape,
+} from "./differential.mjs";
 
 const request = (requestId, method = "ping", params = {}) => ({
   version: 1,
@@ -258,6 +263,18 @@ test("direct tools expose only supported argument names and reject reference opt
   const get = h.tools.get("get_subagent_result");
   const steer = h.tools.get("steer_subagent");
   const args = { profile: "coding", prompt: "work", description: "label", foreground: false };
+  const nativeSpawn = spawn.parameters.anyOf[0];
+  expect(Object.keys(nativeSpawn.properties).sort()).toEqual(
+    [...referenceFixture.toolArgumentGaps.piSpawn].sort(),
+  );
+  expect(nativeSpawn.required.sort()).toEqual(["profile", "prompt"]);
+  expect(toolSchemaShape(nativeSpawn)).toEqual(referenceFixture.toolArgumentGaps.piSpawnTypes);
+  // Pi caps description at 1,024 characters in both spawn shapes; the pinned
+  // reference schema accepts any length. This is a documented gap, not parity,
+  // so the cap is pinned here instead of being compared through the schema
+  // shape inventory, which records only primitive types and optionality.
+  expect(nativeSpawn.properties.description.maxLength).toBe(1024);
+  expect(spawn.parameters.anyOf[1].properties.description.maxLength).toBe(1024);
   expect(
     Value.Check(spawn.parameters, {
       subagent_type: "coding",
@@ -301,6 +318,29 @@ test("direct tools expose only supported argument names and reject reference opt
   ).toBe("invalid_request");
 });
 
+test("reference-shaped result timeout rejects zero and follows the capped upper bound", async () => {
+  const h = host();
+  const get = h.tools.get("get_subagent_result");
+  const referenceCeiling = 2_147_483_647 / 1000;
+  for (const [timeout, valid] of [
+    [0, false],
+    [-0.1, false],
+    [0.001, true],
+    [3600, true],
+    [3600.001, false],
+    // The reference accepts this ceiling; Pi's narrower bound is a published gap.
+    [referenceCeiling, false],
+  ]) {
+    const params = { agent_id: "missing", wait: true, timeout };
+    expect(Value.Check(get.parameters, params), `timeout ${timeout}`).toBe(valid);
+    if (!valid)
+      expect(
+        (await get.execute("call", params, undefined, undefined, h.ctx)).details.error.code,
+      ).toBe("invalid_request");
+  }
+  expect(Value.Check(get.parameters, { id: "missing", timeoutMs: 0 })).toBe(true);
+});
+
 test("reference-shaped tool arguments can start and retrieve a direct run", async () => {
   const { h, close } = await rpcFixture();
   try {
@@ -328,6 +368,21 @@ test("reference-shaped tool arguments can start and retrieve a direct run", asyn
         h.ctx,
       );
     expect(retrieval.details).toMatchObject({
+      timedOut: false,
+      records: [{ id, status: "completed" }],
+    });
+    // The capped upper bound executes against a settled run: validation alone
+    // would not prove the handler accepts what the schema allows.
+    const boundary = await h.tools
+      .get("get_subagent_result")
+      .execute(
+        "reference-boundary",
+        { agent_id: id, wait: true, timeout: 3600 },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+    expect(boundary.details).toMatchObject({
       timedOut: false,
       records: [{ id, status: "completed" }],
     });
@@ -432,15 +487,54 @@ test("a successful run exposes exact public records and bounded ordered tagged u
         capabilities: { referenceEvents: [] },
       },
     });
-    expect(h.emitted.some(({ name }) => name.startsWith("subagents:"))).toBe(false);
+    expectPiDifferential("success", h.emitted, {
+      status: record.status,
+      outcomeKind: record.outcome.kind,
+    });
   } finally {
     await close();
   }
 });
 
+test("reference compatibility fixture stays pinned and all unverified channels remain absent", async () => {
+  expect(referenceFixture.reference).toBe("@gotgenes/pi-subagents");
+  expect(referenceFixture.version).toBe("25.0.5");
+  expect(referenceFixture.verifiedChannels).toEqual([]);
+  expect(referenceFixture.requiredBeforeAnyFutureClaim).toEqual([
+    "success",
+    "failure",
+    "abort",
+    "steer",
+    "restart",
+  ]);
+  const channels = referenceFixture.notEmitted.map(({ channel }) => channel);
+  expect(new Set(channels).size).toBe(channels.length);
+  expect(channels).toContain("subagents:child:disposed");
+  expect(channels).toContain("subagents:settings_changed");
+  expect(Object.keys(referenceFixture.channelTraces)).toEqual([
+    "resume",
+    "update",
+    "compacted",
+    "settings",
+    "steerBuffered",
+  ]);
+  expect(referenceFixture.piEvidence.failure).toMatchObject({
+    crashed: { outcomeKind: "uncertain" },
+    observed: { outcomeKind: "observed" },
+  });
+
+  const h = host();
+  await h.start();
+  await h.request(request("reference-capabilities", "capabilities"));
+  expect(h.replies().at(-1).result.profiles.coding.referenceEvents).toEqual([]);
+  expect(h.emitted.some(({ name }) => channels.includes(name))).toBe(false);
+  h.shutdown();
+});
+
 test("an abnormal child exit after settlement does not emit a successful terminal event", async () => {
   const { h, close } = await rpcFixture();
   try {
+    const scenarioStart = h.emitted.length;
     await h.request(request("crash", "spawn", { profile: "coding", prompt: "crash-after-settle" }));
     const { id } = h.replies().at(-1).result;
     await h.request(request("wait-for-crash", "wait", { ids: [id], timeoutMs: 3000 }));
@@ -452,6 +546,53 @@ test("an abnormal child exit after settlement does not emit a successful termina
       error: { code: "transport_lost" },
     });
     expect(terminal[0].value).not.toHaveProperty("result");
+    expectPiDifferential(
+      "failure",
+      h.emitted.slice(scenarioStart),
+      {
+        status: terminal[0].value.status,
+        outcomeKind: h.replies().at(-1).result.records[0].outcome.kind,
+        errorCode: terminal[0].value.error.code,
+      },
+      { evidencePin: "crashed" },
+    );
+  } finally {
+    await close();
+  }
+});
+
+test("steer and abort run paths emit no unverified reference channels", async () => {
+  const { h, close } = await rpcFixture();
+  try {
+    await h.request(request("hold", "spawn", { profile: "coding", prompt: "hold" }));
+    const id = h.replies().at(-1).result.id;
+    const service = pkg.getSubagentsService();
+    for (let attempt = 0; attempt < 100 && service.getRecord(id).status !== "running"; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(service.getRecord(id).status).toBe("running");
+
+    const steerStart = h.emitted.length;
+    expect(await service.steer(id, "change course")).toBe(false);
+    expectPiDifferential(
+      "steer",
+      h.emitted.slice(steerStart),
+      {
+        piAccepted: false,
+      },
+      { steerOutcome: "rejected" },
+    );
+
+    const abortStart = h.emitted.length;
+    expect(service.abort(id)).toBe(true);
+    await h.request(request("wait-abort", "wait", { ids: [id], timeoutMs: 3000 }));
+    expect(
+      h.emitted.filter(({ name }) => name === "multiagent:v1:run:terminal").at(-1).value.status,
+    ).toBe("stopped");
+    expectPiDifferential("abort", h.emitted.slice(abortStart), {
+      status: service.getRecord(id).status,
+      outcomeKind: service.getRecord(id).outcome.kind,
+    });
   } finally {
     await close();
   }
