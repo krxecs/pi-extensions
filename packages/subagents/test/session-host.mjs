@@ -1,13 +1,44 @@
+import childProcess from "node:child_process";
+import { readdirSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { createSubagentsExtension } from "../dist/index.mjs";
 
 const [mode, cwd, sessionDir, agentDir, sessionFile, runId] = process.argv.slice(2);
+const workflowSpawn = mode.startsWith("workflow-spawn");
+const workflowRoot = path.join(cwd, ".pixt", "workflows");
+if (mode === "workflow-spawn-intent") {
+  const spawn = childProcess.spawn;
+  childProcess.spawn = (command, args, options) => {
+    if (args?.includes("rpc")) {
+      const journal = readdirSync(workflowRoot).find((file) => file.endsWith(".json"));
+      writeFileSync(path.join(cwd, "intent-ready"), journal);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    }
+    return spawn(command, args, options);
+  };
+} else if (mode === "workflow-spawn-observation") {
+  const rename = fs.rename;
+  fs.rename = async (from, to) => {
+    if (path.dirname(to) === workflowRoot && to.endsWith(".json")) {
+      const observation = JSON.parse(await fs.readFile(from, "utf8")).attempt.observation;
+      if (observation?.kind === "observed") {
+        await fs.writeFile(path.join(cwd, "observation-ready"), JSON.stringify(observation));
+        return new Promise(() => {});
+      }
+    }
+    return rename(from, to);
+  };
+}
+syncBuiltinESMExports();
+const { createSubagentsExtension } = await import("../dist/index.mjs");
 const tools = new Map();
 const handlers = new Map();
 const events = new Map();
 const emitted = [];
 const manager =
-  mode === "spawn" || mode === "isolate"
+  mode === "spawn" || mode === "isolate" || workflowSpawn || mode === "workflow-inspect"
     ? SessionManager.create(cwd, sessionDir)
     : SessionManager.open(sessionFile);
 manager.appendMessage({
@@ -37,9 +68,55 @@ createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300 })({
     },
   },
 });
-const ctx = { sessionManager: manager };
+const ctx = { cwd, isProjectTrusted: () => true, sessionManager: manager };
 await handlers.get("session_start")({}, ctx);
-if (mode === "spawn") {
+if (workflowSpawn) {
+  const result = await tools.get("workflow").execute(
+    "workflow-spawn",
+    {
+      version: 1,
+      action: "launch",
+      params: {
+        scope: "project",
+        plan: {
+          version: 1,
+          scope: "project",
+          inputs: {},
+          steps: [
+            { id: "crash-window", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] },
+          ],
+        },
+      },
+    },
+    new AbortController().signal,
+    undefined,
+    ctx,
+  );
+  console.log(
+    JSON.stringify({ id: result.details.result.id, sessionFile: manager.getSessionFile() }),
+  );
+  setInterval(() => {}, 60_000);
+} else if (mode === "workflow-inspect") {
+  const result = await tools
+    .get("workflow")
+    .execute(
+      "workflow-inspect",
+      { version: 1, action: "status", params: { id: runId } },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+  const stopped = await tools
+    .get("workflow")
+    .execute(
+      "workflow-stop",
+      { version: 1, action: "stop", params: { id: runId } },
+      new AbortController().signal,
+      undefined,
+      ctx,
+    );
+  console.log(JSON.stringify({ status: result.details.result, stop: stopped.details }));
+} else if (mode === "spawn") {
   const started = await tools
     .get("subagent")
     .execute(

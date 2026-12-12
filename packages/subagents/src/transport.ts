@@ -69,12 +69,12 @@ export type ChildControl = {
   steer(message: string): Promise<boolean>;
   abort(): void;
 };
-const cliPath = join(
+export const defaultCliPath = join(
   dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent/rpc-entry"))),
   "cli.js",
 );
 const maxRecord = 1024 * 1024;
-const maxResultBytes = 64 * 1024;
+const directResultLimitBytes = 64 * 1024;
 const maxProgress = 64;
 const graceMs = 1000;
 const rpcEvents = new Set([
@@ -111,13 +111,16 @@ export async function runChild(
   onProgress: (progress: Progress) => void,
   onControl?: (control: ChildControl) => void,
   abortGraceMs = 30_000,
+  maxResultBytes = directResultLimitBytes,
 ): Promise<Outcome> {
+  // The result is only part of the RPC record, which also carries message metadata.
+  const maxRecordBytes = Math.max(maxRecord, maxResultBytes + 64 * 1024);
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(
       process.execPath,
       [
-        profile.cliPath ?? cliPath,
+        profile.cliPath ?? defaultCliPath,
         "--mode",
         "rpc",
         "--no-session",
@@ -261,7 +264,7 @@ export async function runChild(
           fail("transport_lost", "Invalid state response");
           return;
         }
-        issue("prompt", { message: prompt });
+        if (!aborting) issue("prompt", { message: prompt });
       } else {
         if (!object(record.data) || typeof record.data.disposition !== "string") {
           fail("transport_lost", "Invalid prompt disposition");
@@ -350,7 +353,7 @@ export async function runChild(
       const newline = chunk.indexOf(10, offset);
       const end = newline < 0 ? chunk.length : newline;
       const segment = chunk.subarray(offset, end);
-      if (buffer.length + segment.length > maxRecord) {
+      if (buffer.length + segment.length > maxRecordBytes) {
         fail("transport_lost", "RPC record too large");
         break;
       }
@@ -502,7 +505,7 @@ export async function runChild(
       };
       if (!(await awaitExit())) {
         child.kill("SIGKILL");
-        if (!(await awaitExit()) && !outcome.error) {
+        if (!(await awaitExit()) && (!outcome.error || aborting)) {
           outcome = {
             kind: dispatched ? "uncertain" : "observed",
             error: { code: "transport_lost", message: "RPC child cleanup incomplete" },

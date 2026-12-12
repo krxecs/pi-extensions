@@ -51,6 +51,27 @@ export const facadeSpawnRejects = [
   "inheritContext",
   "bypassQueue",
 ] as const;
+const workflowStep = object({
+  id,
+  prompt: text,
+  profile: id,
+  dependsOn: Type.Array(id, { maxItems: 0 }),
+});
+const workflowPlan = object({
+  version: Type.Literal(1),
+  scope: Type.Union([Type.Literal("project"), Type.Literal("user")]),
+  inputs: Type.Record(Type.String(), Type.Unknown()),
+  steps: Type.Array(workflowStep, { minItems: 1, maxItems: 1 }),
+});
+const workflowAction = <A extends string, P extends TSchema>(action: A, params: P) =>
+  object({ version: Type.Literal(1), action: Type.Literal(action), params });
+export const workflowParams = Type.Union([
+  workflowAction("launch", object({ scope: workflowPlan.properties.scope, plan: workflowPlan })),
+  workflowAction("status", object({ id })),
+  workflowAction("results", object({ id })),
+  workflowAction("stop", object({ id })),
+]);
+export type WorkflowRequest = Static<typeof workflowParams>;
 export const emptyParams = object({});
 export const methodParams = {
   ping: emptyParams,
