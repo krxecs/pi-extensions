@@ -27,14 +27,16 @@ export type WorkflowStep = {
 
 export type ToolPolicy = { allow?: string[]; deny?: string[] };
 
-type PlanSteps = [WorkflowStep, ...WorkflowStep[]];
+export type PlanSteps = [WorkflowStep, ...WorkflowStep[]];
 
 export type SavedDefinition = {
   version: 1;
   name: string;
   scope: WorkflowScope;
   inputSchema: Record<string, unknown>;
-  source: { kind: "dag"; plan: { version: 1; steps: PlanSteps } };
+  source:
+    | { kind: "dag"; plan: { version: 1; steps: PlanSteps } }
+    | { kind: "instructions"; instructions: string };
 };
 
 const SUPPORTED_SCHEMA_TYPES = new Set([
@@ -75,6 +77,7 @@ const TOOLS_KEYS = new Set(["allow", "deny"]);
 const RESULT_REF_KEYS = new Set(["stepId", "key"]);
 const DEFINITION_KEYS = new Set(["version", "name", "scope", "inputSchema", "source"]);
 const SOURCE_KEYS = new Set(["kind", "plan"]);
+const INSTRUCTION_SOURCE_KEYS = new Set(["kind", "instructions"]);
 const PLAN_KEYS = new Set(["version", "steps"]);
 
 function invalid(message: string): RunFailure {
@@ -338,8 +341,26 @@ export function validateDefinition(
   rejectUnknownFields(value, DEFINITION_KEYS, "Workflow definition");
   validateSchemaSubset(value.inputSchema, "Definition inputSchema");
   const source = value.source;
-  if (!isObjectLike(source) || source.kind !== "dag")
-    throw invalid("Workflow definition source must declare a dag plan");
+  if (!isObjectLike(source)) throw invalid("Workflow definition source must be an object");
+  if (source.kind === "instructions") {
+    rejectUnknownFields(source, INSTRUCTION_SOURCE_KEYS, "Definition source");
+    const instructions = source.instructions;
+    if (
+      typeof instructions !== "string" ||
+      instructions.length < 1 ||
+      instructions.length > MAX_TEXT_LENGTH
+    )
+      throw invalid(`Definition instructions must be 1-${MAX_TEXT_LENGTH} characters`);
+    return {
+      version: 1,
+      name,
+      scope,
+      inputSchema: value.inputSchema as Record<string, unknown>,
+      source: { kind: "instructions", instructions },
+    };
+  }
+  if (source.kind !== "dag")
+    throw invalid("Workflow definition source must declare a dag plan or instructions");
   rejectUnknownFields(source, SOURCE_KEYS, "Definition source");
   const plan = source.plan;
   if (!isObjectLike(plan)) throw invalid("Definition plan must be an object");

@@ -90,11 +90,16 @@ export type Config = {
   timeoutMs?: number;
   abortGraceMs?: number;
   directRecordTtlMs?: number;
+  /** Name of the profile that runs the bounded workflow planner; instruction launches are refused without it. */
+  plannerProfile?: string;
+  /** Planning child deadline in milliseconds; defaults to 30 seconds. */
+  plannerDeadlineMs?: number;
 };
 export class RunFailure extends Error {
   constructor(
     public code: RunError["code"],
     message: string,
+    public details?: Record<string, unknown>,
   ) {
     super(message);
   }

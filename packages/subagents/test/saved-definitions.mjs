@@ -9,27 +9,31 @@ export function savedDefinition({
   prompt = "Reply BACKGROUND_OK",
   inputSchema = { type: "object", properties: {} },
   settings,
+  instructions,
 } = {}) {
   return {
     version: 1,
     name,
     scope,
     inputSchema,
-    source: {
-      kind: "dag",
-      plan: {
-        version: 1,
-        steps: [
-          {
-            id: stepId,
-            prompt,
-            profile: "coding",
-            dependsOn: [],
-            ...(settings === undefined ? {} : { settings }),
-          },
-        ],
-      },
-    },
+    source:
+      instructions === undefined
+        ? {
+            kind: "dag",
+            plan: {
+              version: 1,
+              steps: [
+                {
+                  id: stepId,
+                  prompt,
+                  profile: "coding",
+                  dependsOn: [],
+                  ...(settings === undefined ? {} : { settings }),
+                },
+              ],
+            },
+          }
+        : { kind: "instructions", instructions },
   };
 }
 

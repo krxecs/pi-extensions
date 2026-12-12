@@ -18,6 +18,7 @@ import {
   DEFINITION_NAME,
   definitionSha256,
   MAX_INPUT_BYTES,
+  type PlanSteps,
   readDefinitionFile,
   resolveStepCwd,
   resolveToolPolicy,
@@ -29,6 +30,7 @@ import {
   type WorkflowScope,
   type WorkflowStep,
 } from "./definitions.js";
+import { type PlannerConfig, planWithPlanner } from "./planner.js";
 import { RunFailure } from "./service.js";
 import {
   defaultCliPath,
@@ -109,6 +111,8 @@ type Active = {
 };
 const resultLimit = 1024 * 1024;
 const deadlineMs = 600_000;
+// Bounded planning children; launches beyond the cap are rejected before any child spawns.
+const plannerSlots = 2;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const now = () => new Date().toISOString();
@@ -356,9 +360,12 @@ function serialize<T>(active: Active, mutate: () => Promise<T>) {
 export class WorkflowService {
   private active = new Map<string, Active>();
   private closing = false;
+  private planning = 0;
+  private planningControllers = new Set<AbortController>();
   constructor(
     private profiles: Record<string, Profile>,
     private abortGraceMs: number,
+    private planner?: PlannerConfig,
   ) {}
 
   private scopes(ctx: ExtensionContext): Scope[] {
@@ -414,39 +421,67 @@ export class WorkflowService {
     throw new RunFailure("unknown_run", "Unknown workflow run");
   }
 
-  private async launch(request: Launch, ctx: ExtensionContext, sessionId: string) {
+  private async launch(
+    request: Launch,
+    ctx: ExtensionContext,
+    sessionId: string,
+    signal?: AbortSignal,
+  ) {
     const { scope, source, settings: runSettings } = structuredClone(request);
-    if (!DEFINITION_NAME.test(source.name))
-      throw new RunFailure("invalid_request", "Invalid workflow definition name");
-    // Name lookup prefers the project's own definition and falls back to user storage for
-    // project scope only; user-scope launches read user storage alone. A definition that
-    // exists but is malformed rejects the launch instead of falling back.
-    const candidates: { scope: WorkflowScope; location: Location }[] = [];
-    if (scope === "project")
-      candidates.push({
-        scope: "project",
-        location: await storage(ctx, "project", false, ["definitions"]),
-      });
-    candidates.push({
-      scope: "user",
-      location: await storage(ctx, "user", false, ["definitions"]),
-    });
-    let found: { definition: SavedDefinition; bytes: Buffer } | undefined;
-    for (const candidate of candidates) {
-      const file = path.join(candidate.location.root, `${source.name}.json`);
-      if (!(await exists(file))) continue;
-      const { bytes, value } = await readDefinitionFile(file);
-      found = {
-        bytes,
-        definition: validateDefinition(value, source.name, candidate.scope, this.profiles),
-      };
-      break;
-    }
-    if (!found) throw new RunFailure("invalid_request", "Unknown workflow definition");
-    if (JSON.stringify(source.inputs).length > MAX_INPUT_BYTES)
+    // Authorize the scope and validate caller-controlled inputs and settings before any model
+    // call; instruction sources plan only after this passes.
+    if (scope === "project" && !ctx.isProjectTrusted?.())
+      throw new RunFailure("unauthorized", "Project workflow storage requires a trusted project");
+    const runTools = validateToolPolicy(runSettings?.tools, "Workflow run settings.tools");
+    const inputs = source.inputs;
+    if (Buffer.byteLength(JSON.stringify(inputs)) > MAX_INPUT_BYTES)
       throw new RunFailure("invalid_request", "Workflow inputs exceed the size limit");
-    validateInputs(source.inputs, found.definition.inputSchema);
-    const steps = found.definition.source.plan.steps;
+    let definition: SavedDefinition | undefined;
+    let definitionBytes: Buffer | undefined;
+    let inputSchema: Record<string, unknown>;
+    let steps: PlanSteps;
+    if (source.kind === "saved") {
+      if (!DEFINITION_NAME.test(source.name))
+        throw new RunFailure("invalid_request", "Invalid workflow definition name");
+      // Name lookup prefers the project's own definition and falls back to user storage for
+      // project scope only; user-scope launches read user storage alone. A definition that
+      // exists but is malformed rejects the launch instead of falling back.
+      const candidates: { scope: WorkflowScope; location: Location }[] = [];
+      if (scope === "project")
+        candidates.push({
+          scope: "project",
+          location: await storage(ctx, "project", false, ["definitions"]),
+        });
+      candidates.push({
+        scope: "user",
+        location: await storage(ctx, "user", false, ["definitions"]),
+      });
+      let found: { definition: SavedDefinition; bytes: Buffer } | undefined;
+      for (const candidate of candidates) {
+        const file = path.join(candidate.location.root, `${source.name}.json`);
+        if (!(await exists(file))) continue;
+        const { bytes, value } = await readDefinitionFile(file);
+        found = {
+          bytes,
+          definition: validateDefinition(value, source.name, candidate.scope, this.profiles),
+        };
+        break;
+      }
+      if (!found) throw new RunFailure("invalid_request", "Unknown workflow definition");
+      definition = found.definition;
+      definitionBytes = found.bytes;
+      inputSchema = definition.inputSchema;
+      validateInputs(inputs, inputSchema);
+      if (definition.source.kind === "instructions") {
+        // Saved instructions skip the predeclared plan and go through the bounded planner.
+        steps = await this.plan(definition.source.instructions, inputs, ctx, scope, signal);
+      } else {
+        steps = definition.source.plan.steps;
+      }
+    } else {
+      inputSchema = {};
+      steps = await this.plan(source.instructions, inputs, ctx, scope, signal);
+    }
     if (steps.length > 1)
       throw new RunFailure(
         "unsupported_capability",
@@ -464,7 +499,6 @@ export class WorkflowService {
     const location = await storage(ctx, scope, true);
     const base = scope === "project" ? location.originCwd : await realpath(ctx.cwd);
     const profileBase = await realpath(configured.cwd);
-    const runTools = validateToolPolicy(runSettings?.tools, "Workflow run settings.tools");
     // Deny wins: denies union across the run and step layers, the most specific explicit
     // allowlist wins, and the effective allowlist subtracts the deny union. This is
     // declarative policy, not an OS sandbox.
@@ -484,16 +518,20 @@ export class WorkflowService {
       plan: {
         version: 1,
         scope,
-        inputs: structuredClone(source.inputs),
-        inputSchema: found.definition.inputSchema,
+        inputs: structuredClone(inputs),
+        inputSchema,
         steps,
       },
-      definition: {
-        name: found.definition.name,
-        scope: found.definition.scope,
-        sha256: definitionSha256(found.bytes),
-        snapshot: found.definition,
-      },
+      ...(definition !== undefined && definitionBytes !== undefined
+        ? {
+            definition: {
+              name: definition.name,
+              scope: definition.scope,
+              sha256: definitionSha256(definitionBytes),
+              snapshot: definition,
+            },
+          }
+        : {}),
       effectiveSettings: {
         profile: step.profile,
         cwd: profile.cwd,
@@ -563,6 +601,50 @@ export class WorkflowService {
     return { id, scope, planStatus: "ready" as const, state: journal.state };
   }
 
+  private async plan(
+    instructions: string,
+    inputs: Record<string, unknown>,
+    ctx: ExtensionContext,
+    scope: Scope,
+    signal?: AbortSignal,
+  ): Promise<PlanSteps> {
+    if (!this.planner)
+      throw new RunFailure(
+        "unsupported_capability",
+        "Workflow planning requires a configured planner profile",
+      );
+    if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
+    if (this.planning >= plannerSlots)
+      throw new RunFailure("capacity_exceeded", "Workflow planner is at capacity");
+    const base =
+      scope === "project" ? await canonicalProjectRoot(ctx.cwd) : await realpath(ctx.cwd);
+    this.planning++;
+    const controller = new AbortController();
+    this.planningControllers.add(controller);
+    const relay = () => controller.abort();
+    signal?.addEventListener("abort", relay, { once: true });
+    if (signal?.aborted) controller.abort();
+    try {
+      const steps = await planWithPlanner({
+        planner: this.planner,
+        instructions,
+        inputs,
+        profiles: this.profiles,
+        base,
+        abortGraceMs: this.abortGraceMs,
+        resultLimit,
+        signal: controller.signal,
+      });
+      // A planner reply that lands after shutdown cannot start a run.
+      if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
+      return steps;
+    } finally {
+      signal?.removeEventListener("abort", relay);
+      this.planningControllers.delete(controller);
+      this.planning--;
+    }
+  }
+
   private async observe(active: Active, running: ReturnType<typeof runChild>) {
     const outcome = await running.catch(() => ({
       kind: "uncertain" as const,
@@ -613,12 +695,18 @@ export class WorkflowService {
 
   async shutdown() {
     this.closing = true;
+    for (const controller of this.planningControllers) controller.abort();
     await Promise.allSettled([...this.active.values()].map((active) => this.stop(active)));
   }
 
-  async action(request: WorkflowRequest, ctx: ExtensionContext, sessionId: string) {
+  async action(
+    request: WorkflowRequest,
+    ctx: ExtensionContext,
+    sessionId: string,
+    signal?: AbortSignal,
+  ) {
     if (request.action === "launch")
-      return success("launch", await this.launch(request.params, ctx, sessionId));
+      return success("launch", await this.launch(request.params, ctx, sessionId, signal));
     const { id } = request.params;
     if (!uuid.test(id)) throw new RunFailure("invalid_request", "Invalid workflow ID");
     const { location, journal } = await this.locate(ctx, id);
