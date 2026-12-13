@@ -11,6 +11,7 @@ export function savedDefinition({
   settings,
   instructions,
   source,
+  steps,
 } = {}) {
   return {
     version: 1,
@@ -24,7 +25,7 @@ export function savedDefinition({
             kind: "dag",
             plan: {
               version: 1,
-              steps: [
+              steps: steps ?? [
                 {
                   id: stepId,
                   prompt,

@@ -46,6 +46,9 @@ function host(fixtureDirectory, config = {}) {
   createSubagentsExtension({
     profiles: { coding: profile },
     abortGraceMs: 300,
+    // Keep the launch-time result headroom reservation small so byte-exact quota
+    // fixtures measure the journal itself, not the default 1 MiB result limit.
+    resultLimitBytes: 1024,
     ...config,
   })({
     registerTool(tool) {

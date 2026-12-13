@@ -5,7 +5,7 @@ import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { removeDirectory } from "./cleanup.mjs";
-import { writeSavedDefinition } from "./saved-definitions.mjs";
+import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
 import { sse } from "./sse.mjs";
 
@@ -139,13 +139,7 @@ const step = (id, prompt, extra = {}) => ({
   ...extra,
 });
 
-const dagDefinition = (name, steps) => ({
-  version: 1,
-  name,
-  scope: "project",
-  inputSchema: { type: "object", properties: {} },
-  source: { kind: "dag", plan: { version: 1, steps } },
-});
+const dagDefinition = (name, steps) => savedDefinition({ name, steps });
 
 const launchSaved = (name) => ({
   version: 1,

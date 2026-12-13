@@ -105,7 +105,16 @@ export type Config = {
   activeRuns?: number;
   /** Durable workflow journal quota in bytes; defaults to the contract's 100 MiB boundary. */
   journalQuotaBytes?: number;
+  /** Maximum steps per workflow plan; defaults to the contract's 8, at most 64. */
+  maxSteps?: number;
+  /** Per-step child deadline in milliseconds; defaults to 10 minutes, at most one hour. */
+  stepDeadlineMs?: number;
+  /** Serialized result byte limit per step; defaults to 1 MiB, at most 64 MiB. */
+  resultLimitBytes?: number;
 };
+/** True for the typed failure raised when a run id resolves to no stored record. */
+export const isUnknownRun = (error: unknown): error is RunFailure =>
+  error instanceof RunFailure && error.code === "unknown_run";
 export class RunFailure extends Error {
   constructor(
     public code: RunError["code"],

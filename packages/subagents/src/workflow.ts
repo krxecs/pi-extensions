@@ -26,6 +26,7 @@ import { Value } from "typebox/value";
 import type { ChildCapacity } from "./capacity.js";
 import type { WorkflowCommand, WorkflowRequest } from "./contract.js";
 import {
+  BUILTIN_TOOL_NAMES,
   DEFINITION_NAME,
   definitionSha256,
   isWithinTrustedBase,
@@ -46,7 +47,7 @@ import {
 import { isObjectLike, validateJsonNumbersAndDepth } from "./object.js";
 import { hasExplicitExtensionArgument, hasPiArgumentErrors } from "./pi-args.js";
 import { type PlannerConfig, planWithPlanner } from "./planner.js";
-import { MAX_TEXT_LENGTH, RunFailure } from "./service.js";
+import { isUnknownRun, MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 import {
   defaultCliPath,
   type Outcome,
@@ -156,12 +157,22 @@ type Active = {
   /** Set when a continue() takeover owns this run; the execute tail finalizes its state. */
   resumed?: boolean;
 };
-const resultLimit = 1024 * 1024;
-const childTools = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
+/** Shipped serialized result limit; the acceptance contract pins the 1 MiB boundary. */
+export const RESULT_LIMIT_DEFAULT_BYTES = 1024 * 1024;
+const childTools = new Set<string>(BUILTIN_TOOL_NAMES);
 // Pi 1.7.0's built-in startup selection when no settings layer overrides defaultTools.
 const defaultChildTools = ["read", "bash", "edit", "write"];
 /** Shipped durable journal quota; the acceptance contract pins the 100 MiB boundary. */
 export const JOURNAL_QUOTA_DEFAULT_BYTES = 100 * 1024 * 1024;
+/** Every legitimate run state; a journal carrying any other value is invalid evidence. */
+const WORKFLOW_RUN_STATES = new Set<WorkflowRunState>([
+  "active",
+  "interrupted",
+  "completed",
+  "failed",
+  "stopping",
+  "stopped",
+]);
 /** Run states whose journals quota pressure may evict; never active, stopping, or interrupted. */
 const TERMINAL_RUN_STATES = new Set(["completed", "failed", "stopped"]);
 /** Attempt states that close without outstanding evidence; intent-bearing non-terminal states
@@ -173,13 +184,12 @@ const SETTLED_ATTEMPT_STATES = new Set<WorkflowAttemptState>([
   "cancelled_observed",
   "abandoned",
 ]);
-const deadlineMs = 600_000;
+/** Shipped per-step deadline; the acceptance contract pins the 10 minute boundary. */
+export const STEP_DEADLINE_DEFAULT_MS = 600_000;
 // Bounded planning children; launches beyond the cap are rejected before any child spawns.
 const plannerSlots = 2;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
-const isUnknownRun = (error: unknown): error is RunFailure =>
-  error instanceof RunFailure && error.code === "unknown_run";
 function validateAvailableTools(
   policy: ToolPolicy | undefined,
   source: "request" | "planner" = "request",
@@ -346,6 +356,9 @@ const VERIFIED_STATES = new Set<WorkflowAttemptState>(["succeeded_observed", "su
 /** True when an attempt state counts as verified work that dependents may reuse. */
 const isVerified = (state: WorkflowAttemptState | undefined): boolean =>
   state !== undefined && VERIFIED_STATES.has(state);
+/** True when every plan step's current attempt verified. */
+const allStepsVerified = (journal: WorkflowJournal): boolean =>
+  journal.plan.steps.every((candidate) => isVerified(currentAttempt(journal, candidate.id)?.state));
 // Corrupted or foreign attempt records must fail as invalid journals instead of crashing
 // readers or surfacing unknown states in status.
 function isAttemptRecord(attempt: unknown): attempt is StepAttempt {
@@ -541,14 +554,19 @@ async function canonicalProjectRoot(cwd: string) {
 const withinBase = async (base: string, candidate: string) =>
   isWithinTrustedBase(await realpath(base), candidate);
 
+/** Project scope is available only when the host trusts this project. */
+function assertProjectTrusted(ctx: ExtensionContext, scope: Scope): void {
+  if (scope === "project" && !ctx.isProjectTrusted?.())
+    throw new RunFailure("unauthorized", "Project workflow storage requires a trusted project");
+}
+
 async function storage(
   ctx: ExtensionContext,
   scope: Scope,
   create = false,
   subdirs: readonly string[] = ["workflows"],
 ): Promise<Location> {
-  if (scope === "project" && !ctx.isProjectTrusted?.())
-    throw new RunFailure("unauthorized", "Project workflow storage requires a trusted project");
+  assertProjectTrusted(ctx, scope);
   const originCwd = scope === "project" ? await canonicalProjectRoot(ctx.cwd) : ctx.cwd;
   let root = scope === "project" ? originCwd : path.resolve(getAgentDir());
   if (scope === "user") {
@@ -582,7 +600,11 @@ async function storage(
   return { root, originCwd, scope };
 }
 
-async function load(location: Location, id: string): Promise<WorkflowJournal> {
+async function load(
+  location: Location,
+  id: string,
+  maxBytes: number = (MAX_PLAN_STEPS + 2) * RESULT_LIMIT_DEFAULT_BYTES,
+): Promise<WorkflowJournal> {
   try {
     const file = await open(
       runFile(location.root, id),
@@ -593,7 +615,7 @@ async function load(location: Location, id: string): Promise<WorkflowJournal> {
       const info = await file.stat();
       if (!info.isFile())
         throw new RunFailure("result_unavailable", "Workflow journal is not a file");
-      if (info.size > (MAX_PLAN_STEPS + 2) * resultLimit)
+      if (info.size > maxBytes)
         throw new RunFailure("result_invalid", "Workflow journal exceeds the byte limit");
       journal = JSON.parse(await file.readFile("utf8"));
     } finally {
@@ -606,6 +628,7 @@ async function load(location: Location, id: string): Promise<WorkflowJournal> {
     if (
       journal.version !== 1 ||
       journal.id !== id ||
+      !WORKFLOW_RUN_STATES.has(journal.state) ||
       !Array.isArray(journal.attempts) ||
       journal.attempts.length === 0 ||
       !journal.origin
@@ -637,8 +660,21 @@ const stranded = (attempt: StepAttempt) =>
  * that is insufficient the launch rejects without destroying active, interrupted, or
  * uncertain evidence. Unreadable journals occupy quota but are never evicted.
  */
-async function enforceQuota(root: string, protectedId: string, quotaBytes: number) {
-  const entries: { id: string; size: number; updatedAt: string; terminal: boolean }[] = [];
+async function enforceQuota(
+  root: string,
+  protectedId: string,
+  quotaBytes: number,
+  reserveBytes = 0,
+  resultLimitBytes = 0,
+) {
+  const entries: {
+    id: string;
+    size: number;
+    updatedAt: string;
+    terminal: boolean;
+    /** Full result headroom for an incomplete run other than the protected launch. */
+    outstanding: number;
+  }[] = [];
   for (const name of await readdir(root)) {
     if (!name.endsWith(".json")) continue;
     const id = name.slice(0, -5);
@@ -646,6 +682,7 @@ async function enforceQuota(root: string, protectedId: string, quotaBytes: numbe
     const file = path.join(root, name);
     const { size } = await stat(file);
     let terminal = false;
+    let outstanding = 0;
     let updatedAt = "";
     try {
       const parsed = JSON.parse(await readFile(file, "utf8"));
@@ -663,26 +700,37 @@ async function enforceQuota(root: string, protectedId: string, quotaBytes: numbe
         );
       terminal =
         settled && typeof parsed?.state === "string" && TERMINAL_RUN_STATES.has(parsed.state);
+      // An incomplete run still owes its steps' result headroom at settle time; count it in
+      // full (conservative) so two admitted runs cannot jointly exceed the quota when both
+      // settle. The protected launch's own headroom arrives separately as reserveBytes.
+      if (!terminal && id !== protectedId && Array.isArray(parsed?.plan?.steps))
+        outstanding = parsed.plan.steps.length * resultLimitBytes;
     } catch {
       // Unreadable evidence still occupies quota but is never evicted.
     }
-    entries.push({ id, size, updatedAt, terminal });
+    entries.push({ id, size, updatedAt, terminal, outstanding });
   }
   let total = 0;
-  for (const entry of entries) total += entry.size;
-  if (total <= quotaBytes) return;
+  let outstanding = 0;
+  for (const entry of entries) {
+    total += entry.size;
+    outstanding += entry.outstanding;
+  }
+  // Admission counts reserved headroom for results not yet recorded — this launch's and
+  // every incomplete run's — so a journal that fits today still fits once results land.
+  if (total + outstanding + reserveBytes <= quotaBytes) return;
   const evictable = entries.filter((entry) => entry.terminal && entry.id !== protectedId);
   const evictableBytes = evictable.reduce((sum, entry) => sum + entry.size, 0);
-  if (total - evictableBytes > quotaBytes)
+  if (total - evictableBytes + outstanding + reserveBytes > quotaBytes)
     throw new RunFailure("capacity_exceeded", "Durable journal quota is exhausted", {
-      usedBytes: total,
+      usedBytes: total + outstanding + reserveBytes,
       quotaBytes,
     });
   evictable.sort((a, b) =>
     a.updatedAt < b.updatedAt ? -1 : a.updatedAt > b.updatedAt ? 1 : a.id < b.id ? -1 : 1,
   );
   for (const entry of evictable) {
-    if (total <= quotaBytes) break;
+    if (total + outstanding + reserveBytes <= quotaBytes) break;
     await rm(path.join(root, `${entry.id}.json`), { force: true });
     total -= entry.size;
   }
@@ -792,7 +840,24 @@ export class WorkflowService {
     private activeRuns: number,
     /** Durable journal quota in bytes; validated by the host before construction. */
     private journalQuotaBytes: number,
+    /** Maximum steps per plan; validated by the host before construction. */
+    private maxSteps: number = MAX_PLAN_STEPS,
+    /** Per-step child deadline in ms; validated by the host before construction. */
+    private stepDeadlineMs: number = STEP_DEADLINE_DEFAULT_MS,
+    /** Serialized result byte limit; validated by the host before construction. */
+    private resultLimitBytes: number = RESULT_LIMIT_DEFAULT_BYTES,
   ) {}
+
+  /** Largest journal this service's limits can legitimately write. */
+  private journalByteLimit(): number {
+    // The journal also carries plans and metadata beyond results, so a tiny configured
+    // result limit must not make legitimately written journals unreadable: floor the cap
+    // at the shipped-default bound.
+    return Math.max(
+      (this.maxSteps + 2) * this.resultLimitBytes,
+      (MAX_PLAN_STEPS + 2) * RESULT_LIMIT_DEFAULT_BYTES,
+    );
+  }
 
   private assertNotClosing() {
     if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
@@ -816,7 +881,7 @@ export class WorkflowService {
         const id = file.slice(0, -5);
         if (!file.endsWith(".json") || !uuid.test(id)) continue;
         try {
-          if (unfinished(await load(location, id))) {
+          if (unfinished(await load(location, id, this.journalByteLimit()))) {
             await this.interruptOrStop(location, id);
             continue;
           }
@@ -834,7 +899,7 @@ export class WorkflowService {
   private async interruptOrStop(location: Location, id: string) {
     const lease = await acquire(location.root, id);
     try {
-      const journal = await load(location, id);
+      const journal = await load(location, id, this.journalByteLimit());
       if (unfinished(journal)) {
         interrupt(journal);
         await persist(lease, journal);
@@ -846,11 +911,11 @@ export class WorkflowService {
   }
 
   private async strandOrphans(location: Location, id: string) {
-    const journal = await load(location, id);
+    const journal = await load(location, id, this.journalByteLimit());
     if (!journal.attempts.some(stranded)) return;
     const lease = await acquire(location.root, id);
     try {
-      const current = await load(location, id);
+      const current = await load(location, id, this.journalByteLimit());
       if (current.attempts.some(stranded)) {
         strandDispatched(current);
         await persist(lease, current);
@@ -876,7 +941,7 @@ export class WorkflowService {
       );
     const lease = await acquire(location.root, id);
     try {
-      const journal = await load(location, id);
+      const journal = await load(location, id, this.journalByteLimit());
       if (unfinished(journal)) {
         interrupt(journal);
         await persist(lease, journal);
@@ -1027,7 +1092,7 @@ export class WorkflowService {
       );
     const lease = await acquire(location.root, journal.id);
     try {
-      const current = await load(location, journal.id);
+      const current = await load(location, journal.id, this.journalByteLimit());
       const decided = current.attempts.find((attempt) => attempt.id === params.attemptId);
       if (!decided || !isCurrentUncertain(current, params.stepId, params.attemptId))
         throw new RunFailure(
@@ -1043,7 +1108,7 @@ export class WorkflowService {
             "invalid_request",
             "Attestation requires actor, evidence, and result",
           );
-        if (Buffer.byteLength(result) > resultLimit)
+        if (Buffer.byteLength(result) > this.resultLimitBytes)
           throw new RunFailure("result_invalid", "Attested result exceeds the byte limit");
         const step = current.plan.steps.find((candidate) => candidate.id === params.stepId);
         const violation = step === undefined ? undefined : this.schemaViolation(step, result);
@@ -1095,7 +1160,7 @@ export class WorkflowService {
     for (const scope of this.scopes(ctx)) {
       const location = await storage(ctx, scope);
       try {
-        return { location, journal: await load(location, id) };
+        return { location, journal: await load(location, id, this.journalByteLimit()) };
       } catch (error) {
         if (!isUnknownRun(error)) throw error;
       }
@@ -1113,8 +1178,7 @@ export class WorkflowService {
     const { scope, source, settings: runSettings } = structuredClone(request);
     // Authorize the scope and validate caller-controlled inputs and settings before any model
     // call; instruction sources plan only after this passes.
-    if (scope === "project" && !ctx.isProjectTrusted?.())
-      throw new RunFailure("unauthorized", "Project workflow storage requires a trusted project");
+    assertProjectTrusted(ctx, scope);
     const runTools = validateToolPolicy(runSettings?.tools, "Workflow run settings.tools");
     validateAvailableTools(runTools);
     const inputs = source.inputs;
@@ -1162,7 +1226,13 @@ export class WorkflowService {
           const { bytes, value } = await readDefinitionFile(file);
           found = {
             bytes,
-            definition: validateDefinition(value, source.name, candidate.scope, this.profiles),
+            definition: validateDefinition(
+              value,
+              source.name,
+              candidate.scope,
+              this.profiles,
+              this.maxSteps,
+            ),
           };
           break;
         }
@@ -1224,7 +1294,7 @@ export class WorkflowService {
             customArguments: profile.args.length > 0,
             environment,
             allowConfirm: profile.allowConfirm === true,
-            timeoutMs: deadlineMs,
+            timeoutMs: this.stepDeadlineMs,
             abortGraceMs: this.abortGraceMs,
             ...(effectiveTools !== undefined ? { tools: effectiveTools } : {}),
           },
@@ -1286,7 +1356,14 @@ export class WorkflowService {
         await persist(lease, journal);
         await assertLease(lease);
         this.assertNotClosing();
-        await enforceQuota(location.root, id, this.journalQuotaBytes);
+        // Reserve each step's result headroom so the quota still holds after results land.
+        await enforceQuota(
+          location.root,
+          id,
+          this.journalQuotaBytes,
+          steps.length * this.resultLimitBytes,
+          this.resultLimitBytes,
+        );
         this.assertNotClosing();
       } catch (error) {
         // A rejected launch leaves no journal behind: drop the freshly persisted file
@@ -1341,16 +1418,17 @@ export class WorkflowService {
       if (signal?.aborted) controller.abort();
       const base =
         scope === "project" ? await canonicalProjectRoot(ctx.cwd) : await realpath(ctx.cwd);
-      const steps = await planWithPlanner({
-        planner: this.planner,
+      const steps = await planWithPlanner(
+        this.planner,
         instructions,
         inputs,
-        profiles: this.profiles,
+        this.profiles,
         base,
-        abortGraceMs: this.abortGraceMs,
-        resultLimit,
-        signal: controller.signal,
-      });
+        this.abortGraceMs,
+        this.resultLimitBytes,
+        this.maxSteps,
+        controller.signal,
+      );
       // A planner reply that lands after shutdown cannot start a run.
       this.assertNotClosing();
       return steps;
@@ -1380,11 +1458,7 @@ export class WorkflowService {
         else if (active.resumed && active.journal.state === "active")
           // A resumed run ends where its evidence ends: every current attempt verified
           // completes the run; any unverified step leaves it honestly failed.
-          active.journal.state = active.journal.plan.steps.every((candidate) =>
-            isVerified(currentAttempt(active.journal, candidate.id)?.state),
-          )
-            ? "completed"
-            : "failed";
+          active.journal.state = allStepsVerified(active.journal) ? "completed" : "failed";
         await persist(active.lease, active.journal);
       });
     } catch {
@@ -1519,12 +1593,12 @@ export class WorkflowService {
         const outcome = await runChild(
           resolved.profile,
           prompt,
-          deadlineMs,
+          this.stepDeadlineMs,
           controller.signal,
           () => {},
           undefined,
           this.abortGraceMs,
-          resultLimit,
+          this.resultLimitBytes,
         ).catch(
           (): Outcome => ({
             kind: "uncertain",
@@ -1795,12 +1869,7 @@ export class WorkflowService {
         } else {
           attempt.state = "succeeded_observed";
           attempt.observation = outcome;
-          if (
-            active.journal.state === "active" &&
-            active.journal.plan.steps.every((candidate) =>
-              isVerified(currentAttempt(active.journal, candidate.id)?.state),
-            )
-          )
+          if (active.journal.state === "active" && allStepsVerified(active.journal))
             active.journal.state = "completed";
         }
       } else {
@@ -1952,7 +2021,7 @@ export class WorkflowService {
         if (unfinished(journal)) {
           const lease = await latestLease(location.root, id);
           if (!lease || !(await live(lease))) {
-            const current = await load(location, id);
+            const current = await load(location, id, this.journalByteLimit());
             if (unfinished(current)) interrupt(current);
             return success("status", statusOf(current));
           }
@@ -1961,10 +2030,27 @@ export class WorkflowService {
       }
       case "results": {
         // Items keep plan-step order; a schema-violating observation carries its raw result
-        // alongside the error as honest evidence.
-        const items = currentAttempts(journal).map((attempt) => {
+        // alongside the error as honest evidence. stepId/attemptId filter the set, and
+        // cursor/limit paginate it as an offset into the filtered items.
+        const { stepId, attemptId, cursor, limit } = request.params;
+        const offset = cursor === undefined ? 0 : Number(cursor);
+        if (!Number.isSafeInteger(offset) || offset < 0)
+          throw new RunFailure("invalid_request", "Workflow results cursor is invalid");
+        // An explicit attemptId retrieves that retained attempt even after a newer one
+        // superseded it; without one, results report the current attempt per step.
+        const candidates = attemptId === undefined ? currentAttempts(journal) : journal.attempts;
+        const filtered = candidates.filter(
+          (attempt) =>
+            (stepId === undefined || attempt.stepId === stepId) &&
+            (attemptId === undefined || attempt.id === attemptId),
+        );
+        const page = filtered.slice(offset, limit === undefined ? undefined : offset + limit);
+        const items = page.map((attempt) => {
           const { result, kind, error } = attempt.observation ?? {};
-          if (result !== undefined && Buffer.byteLength(JSON.stringify(result)) > resultLimit)
+          if (
+            result !== undefined &&
+            Buffer.byteLength(JSON.stringify(result)) > this.resultLimitBytes
+          )
             throw new RunFailure("result_invalid", "Workflow result exceeds the byte limit");
           const item = { stepId: attempt.stepId, attemptId: attempt.id };
           return result === undefined
@@ -1981,7 +2067,11 @@ export class WorkflowService {
                 ...(error && { error }),
               };
         });
-        return success("results", { items });
+        const nextOffset = offset + items.length;
+        return success("results", {
+          items,
+          ...(nextOffset < filtered.length ? { nextCursor: String(nextOffset) } : {}),
+        });
       }
       case "stop": {
         if (!unfinished(journal)) return success("stop", statusOf(journal));

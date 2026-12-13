@@ -49,11 +49,11 @@ async function fixture(delayMs = 0) {
   };
 }
 
-function host(profile, trusted = true) {
+function host(profile, trusted = true, config = {}) {
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
-  createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300 })({
+  createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300, ...config })({
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
@@ -99,26 +99,19 @@ const savedLaunch = (name, inputs = {}) => ({
 });
 
 function definition(overrides = {}) {
-  return {
-    version: 1,
+  return savedDefinition({
     name: "review",
-    scope: "project",
     inputSchema: {
       type: "object",
       properties: { target: { type: "string" } },
       required: ["target"],
       additionalProperties: false,
     },
-    source: {
-      kind: "dag",
-      plan: {
-        version: 1,
-        steps: [{ id: "only", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] }],
-      },
-    },
     ...overrides,
-  };
+  });
 }
+
+const dagSource = (steps) => savedDefinition({ steps }).source;
 
 const journalPath = (directory, id) => path.join(directory, ".pixt", "workflows", `${id}.json`);
 
@@ -189,15 +182,9 @@ test("a saved single-step DAG completes without model planning and stays frozen 
     await writeSavedDefinition(
       f.directory,
       definition({
-        source: {
-          kind: "dag",
-          plan: {
-            version: 1,
-            steps: [
-              { id: "only", prompt: "Reply EDITED_INSTEAD", profile: "coding", dependsOn: [] },
-            ],
-          },
-        },
+        source: dagSource([
+          { id: "only", prompt: "Reply EDITED_INSTEAD", profile: "coding", dependsOn: [] },
+        ]),
       }),
     );
     const afterEdit = await h.call({ version: 1, action: "status", params: { id } });
@@ -221,18 +208,16 @@ const step = (id, extra = {}) => ({
 });
 
 function dagDefinition(name, steps, overrides = {}) {
-  return {
-    version: 1,
+  return savedDefinition({
     name,
-    scope: "project",
+    steps,
     inputSchema: {
       type: "object",
       properties: { target: { type: "string" } },
       required: ["target"],
     },
-    source: { kind: "dag", plan: { version: 1, steps } },
     ...overrides,
-  };
+  });
 }
 
 const launchSaved = (name, inputs = { target: "t" }) => savedLaunch(name, inputs);
@@ -244,6 +229,31 @@ async function expectRejected(h, f, envelope, code) {
   const journals = await readdir(path.join(f.directory, ".pixt", "workflows")).catch(() => null);
   expect(journals).toBe(null);
 }
+
+test("a one-byte result limit still leaves written journals readable", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeSavedDefinition(f.directory, definition());
+    const h = host(
+      {
+        cwd: f.directory,
+        env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+        args: ["--provider", "smoke", "--model", "smoke-model"],
+      },
+      true,
+      { resultLimitBytes: 1 },
+    );
+    const launched = await h.call(launchSaved("review", { target: "src" }));
+    expect(launched.details).toMatchObject({ ok: true });
+    const status = await waitForStatus(h, launched.details.result.id);
+    expect(status.details.ok).toBe(true);
+    expect(typeof status.details.result.state).toBe("string");
+  } finally {
+    await f.close();
+  }
+});
 
 test("a project definition wins a name collision with the user definition", {
   timeout: 15000,
@@ -257,10 +267,7 @@ test("a project definition wins a name collision with the user definition", {
       f.directory,
       definition({
         name: "dup",
-        source: {
-          kind: "dag",
-          plan: { version: 1, steps: [step("only", { prompt: "PROJECT_WINS" })] },
-        },
+        source: dagSource([step("only", { prompt: "PROJECT_WINS" })]),
       }),
     );
     const userRoot = path.join(f.agentDir, "definitions");
@@ -270,10 +277,7 @@ test("a project definition wins a name collision with the user definition", {
       JSON.stringify({
         ...definition({ name: "dup" }),
         scope: "user",
-        source: {
-          kind: "dag",
-          plan: { version: 1, steps: [step("only", { prompt: "USER_LOSES" })] },
-        },
+        source: dagSource([step("only", { prompt: "USER_LOSES" })]),
       }),
     );
     const h = host({
@@ -493,13 +497,7 @@ test("deep schema enums fail with a typed validation error", async () => {
           required: ["target"],
           additionalProperties: false,
         },
-        source: {
-          kind: "dag",
-          plan: {
-            version: 1,
-            steps: [step("only", { outputSchema: { enum: [nested] } })],
-          },
-        },
+        source: dagSource([step("only", { outputSchema: { enum: [nested] } })]),
       }),
     );
     const h = host({
@@ -574,17 +572,11 @@ test("status shows the effective cwd, profile, and deny-wins tools", {
       f.directory,
       definition({
         name: "settings",
-        source: {
-          kind: "dag",
-          plan: {
-            version: 1,
-            steps: [
-              step("only", {
-                settings: { cwd: "workspace", tools: { allow: ["read", "bash"], deny: ["bash"] } },
-              }),
-            ],
-          },
-        },
+        source: dagSource([
+          step("only", {
+            settings: { cwd: "workspace", tools: { allow: ["read", "bash"], deny: ["bash"] } },
+          }),
+        ]),
       }),
     );
     const h = host({
@@ -611,13 +603,7 @@ test("status shows the effective cwd, profile, and deny-wins tools", {
         f.directory,
         definition({
           name: "escape",
-          source: {
-            kind: "dag",
-            plan: {
-              version: 1,
-              steps: [step("only", { settings: { cwd: "escape-link" } })],
-            },
-          },
+          source: dagSource([step("only", { settings: { cwd: "escape-link" } })]),
         }),
       );
       const escaped = await h.call(launchSaved("escape"));
@@ -666,13 +652,7 @@ test("run settings resolve below step settings with deny-wins", {
       f.directory,
       definition({
         name: "layered",
-        source: {
-          kind: "dag",
-          plan: {
-            version: 1,
-            steps: [step("only", { settings: { tools: { allow: ["write"] } } })],
-          },
-        },
+        source: dagSource([step("only", { settings: { tools: { allow: ["write"] } } })]),
       }),
     );
     const layered = await h.call({

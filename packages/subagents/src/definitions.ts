@@ -9,6 +9,17 @@ import { isObjectLike, validateJsonNumbersAndDepth } from "./object.js";
 import { MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 
 export const MAX_PLAN_STEPS = 8;
+/** Built-in Pi tool names a workflow step may allow or deny. */
+export const BUILTIN_TOOL_NAMES = [
+  "read",
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
+] as const;
 export const DEFINITION_MAX_BYTES = 512 * 1024;
 export const MAX_INPUT_BYTES = 64 * 1024;
 export const DEFINITION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
@@ -262,9 +273,13 @@ function validateStep(value: unknown, index: number): WorkflowStep {
  * Validates step structure, the dependency graph, result references, and profile availability. All failures happen
  * before any journal, lease, or child exists.
  */
-export function validatePlan(steps: unknown, profiles: Record<string, unknown>): PlanSteps {
-  if (!Array.isArray(steps) || steps.length < 1 || steps.length > MAX_PLAN_STEPS)
-    throw invalid(`Workflow plans must contain 1-${MAX_PLAN_STEPS} steps`);
+export function validatePlan(
+  steps: unknown,
+  profiles: Record<string, unknown>,
+  maxSteps: number = MAX_PLAN_STEPS,
+): PlanSteps {
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > maxSteps)
+    throw invalid(`Workflow plans must contain 1-${maxSteps} steps`);
   const validated = steps.map(validateStep);
   const ids = new Set<string>();
   for (const step of validated) {
@@ -347,6 +362,7 @@ export function validateDefinition(
   name: string,
   scope: WorkflowScope,
   profiles: Record<string, unknown>,
+  maxSteps: number = MAX_PLAN_STEPS,
 ): SavedDefinition {
   if (!isObjectLike(value)) throw invalid("Workflow definition must be a JSON object");
   if (value.version !== 1) throw invalid("Workflow definition version must be 1");
@@ -381,7 +397,7 @@ export function validateDefinition(
   if (!isObjectLike(plan)) throw invalid("Definition plan must be an object");
   rejectUnknownFields(plan, PLAN_KEYS, "Definition plan");
   if (plan.version !== 1) throw invalid("Definition plan version must be 1");
-  const steps = validatePlan(plan.steps, profiles);
+  const steps = validatePlan(plan.steps, profiles, maxSteps);
   return {
     version: 1,
     name,

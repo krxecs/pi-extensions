@@ -9,7 +9,7 @@ import {
   validateSpawn,
 } from "./contract.js";
 import { isObjectLike } from "./object.js";
-import { type ChildRecord, RunFailure, type RunService } from "./service.js";
+import { type ChildRecord, isUnknownRun, RunFailure, type RunService } from "./service.js";
 
 export type SpawnOptions = {
   description?: string;
@@ -136,7 +136,7 @@ function unlessMissing<T>(call: () => T): T | undefined {
   try {
     return call();
   } catch (cause) {
-    if (cause instanceof RunFailure && cause.code === "unknown_run") return undefined;
+    if (isUnknownRun(cause)) return undefined;
     throw cause;
   }
 }

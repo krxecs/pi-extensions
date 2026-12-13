@@ -3,15 +3,15 @@ import { ChildCapacity } from "./capacity.js";
 import {
   checked,
   methodParams,
+  parseToolResult,
+  parseToolSpawn,
+  parseToolSteer,
   resultToolParams,
   runError,
   spawnToolParams,
   steerToolParams,
   validateJSON,
   validateJsonPayload,
-  validateToolResult,
-  validateToolSpawn,
-  validateToolSteer,
   workflowCommandParams,
   workflowParams,
 } from "./contract.js";
@@ -30,6 +30,8 @@ import {
 import {
   JOURNAL_QUOTA_DEFAULT_BYTES,
   type PlanningAccess,
+  RESULT_LIMIT_DEFAULT_BYTES,
+  STEP_DEADLINE_DEFAULT_MS,
   type WorkflowReply,
   WorkflowService,
 } from "./workflow.js";
@@ -70,14 +72,14 @@ const toolResult = (operation: () => Promise<unknown> | unknown) =>
  * The /ultracode parser. `on`, `off`, and `skip <request>` are session-routing forms
  * reserved for the routing issue: they are refused here rather than launched as request
  * text. Everything else is the request, trimmed and preserved verbatim; a bare `skip`
- * carries no request and reports usage like empty input.
+ * carries no request text after it, so it is not the reserved `skip <request>` form
+ * and launches as the request "skip".
  */
 const parseUltracode = (args: string) => {
   const trimmed = args.trim();
   if (!trimmed) return { kind: "empty" as const };
   const [first, ...rest] = trimmed.split(/\s+/);
-  if (first === "skip")
-    return rest.length === 0 ? { kind: "empty" as const } : { kind: "reserved" as const };
+  if (first === "skip" && rest.length > 0) return { kind: "reserved" as const };
   if ((first === "on" || first === "off") && rest.length === 0)
     return { kind: "reserved" as const };
   return { kind: "request" as const, request: trimmed };
@@ -96,7 +98,7 @@ function registerTools(
     parameters: spawnToolParams,
     execute(_callId, input, signal, onUpdate, ctx) {
       return toolResult(async () => {
-        const params = validateToolSpawn(input);
+        const params = parseToolSpawn(input);
         const parent = session(ctx);
         const spawned = service.spawn(
           parent,
@@ -135,7 +137,7 @@ function registerTools(
     parameters: resultToolParams,
     execute(_id, input, signal, _onUpdate, ctx) {
       return toolResult(() => {
-        const { id, timeoutMs } = validateToolResult(input);
+        const { id, timeoutMs } = parseToolResult(input);
         return service.wait(session(ctx), [id], { timeoutMs, signal });
       });
     },
@@ -147,7 +149,7 @@ function registerTools(
     parameters: steerToolParams,
     execute(_id, input, _signal, _onUpdate, ctx) {
       return toolResult(() => {
-        const { id, message } = validateToolSteer(input);
+        const { id, message } = parseToolSteer(input);
         return service.steer(session(ctx), id, message);
       });
     },
@@ -193,9 +195,26 @@ export function createSubagentsExtension(config: Config) {
     capacityWaitMs > MAX_TIMEOUT_MS
   )
     throw new Error("Invalid capacity wait");
+  const maxSteps = config.maxSteps ?? MAX_PLAN_STEPS;
+  if (!Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 64)
+    throw new Error("Invalid workflow step limit");
+  const stepDeadlineMs = config.stepDeadlineMs ?? STEP_DEADLINE_DEFAULT_MS;
+  if (
+    !Number.isSafeInteger(stepDeadlineMs) ||
+    stepDeadlineMs < 1 ||
+    stepDeadlineMs > MAX_TIMEOUT_MS
+  )
+    throw new Error("Invalid workflow step deadline");
+  const resultLimitBytes = config.resultLimitBytes ?? RESULT_LIMIT_DEFAULT_BYTES;
+  if (
+    !Number.isSafeInteger(resultLimitBytes) ||
+    resultLimitBytes < 1 ||
+    resultLimitBytes > 64 * 1024 * 1024
+  )
+    throw new Error("Invalid workflow result limit");
   const parallelSteps = config.parallelSteps ?? 2;
   // Parallelism beyond the maximum plan size has no effect, so the bound is the plan cap.
-  if (!Number.isSafeInteger(parallelSteps) || parallelSteps < 1 || parallelSteps > MAX_PLAN_STEPS)
+  if (!Number.isSafeInteger(parallelSteps) || parallelSteps < 1 || parallelSteps > maxSteps)
     throw new Error("Invalid workflow parallel steps");
   const activeRuns = config.activeRuns ?? 2;
   if (!Number.isSafeInteger(activeRuns) || activeRuns < 1 || activeRuns > 64)
@@ -249,6 +268,9 @@ export function createSubagentsExtension(config: Config) {
       parallelSteps,
       activeRuns,
       journalQuotaBytes,
+      maxSteps,
+      stepDeadlineMs,
+      resultLimitBytes,
     );
     let active: { id: string; ctx: ExtensionContext } | undefined;
     let unloaded = false;
@@ -291,7 +313,9 @@ export function createSubagentsExtension(config: Config) {
           ? input.action.slice(0, 256)
           : "";
       try {
-        validateJSON(input);
+        // Workflow admission follows the contract's 128-level strict-JSON limit; the
+        // direct-call facade keeps its tighter depth for untrusted tool payloads.
+        validateJSON(input, 128);
         if (
           input &&
           typeof input === "object" &&

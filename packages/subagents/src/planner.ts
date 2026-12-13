@@ -1,7 +1,13 @@
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "@earendil-works/pi-coding-agent";
-import { MAX_PLAN_STEPS, type PlanSteps, resolveStepCwd, validatePlan } from "./definitions.js";
+import {
+  BUILTIN_TOOL_NAMES,
+  MAX_PLAN_STEPS,
+  type PlanSteps,
+  resolveStepCwd,
+  validatePlan,
+} from "./definitions.js";
 import { isObjectLike } from "./object.js";
 import { hasExplicitExtensionArgument, hasPiArgumentErrors } from "./pi-args.js";
 import { RunFailure } from "./service.js";
@@ -44,12 +50,15 @@ export function plannerPrompt(
   instructions: string,
   inputs: Record<string, unknown>,
   profiles: readonly string[],
+  maxSteps: number = MAX_PLAN_STEPS,
 ): string {
   return [
-    `Convert the workflow instructions into a plan of 1-${MAX_PLAN_STEPS} steps.`,
-    'Reply with only one JSON object in exactly this shape: {"steps":[{"id":"...","prompt":"...","profile":"...","dependsOn":[]}]}',
+    `Convert the workflow instructions into a plan of 1-${maxSteps} steps.`,
+    'Reply with only one JSON object in exactly this shape: {"steps":[{"id":"...","prompt":"...","profile":"...","dependsOn":[],"settings":{"cwd":"...","tools":{"allow":["..."],"deny":["..."]}}}]}',
     "Step ids are unique and match [A-Za-z0-9][A-Za-z0-9._-]{0,255}; dependsOn lists the ids of steps this step depends on.",
     `profile must be one of: ${profiles.join(", ")}.`,
+    `settings is optional; include only cwd and/or tools when a step needs them. Tool names must come from: ${BUILTIN_TOOL_NAMES.join(", ")}.`,
+    "outputSchema and resultRefs are optional; include resultRefs only to reference results of steps this step depends on.",
     "Include no other keys, fields, or prose.",
     "",
     `Inputs: ${JSON.stringify(inputs)}`,
@@ -63,18 +72,17 @@ export function plannerPrompt(
  * transport, timeout, malformed output, or a generated step failing validation — is a
  * planner_failed pre-dispatch failure; no journal, lease, or coding child is created.
  */
-export async function planWithPlanner(options: {
-  planner: PlannerConfig;
-  instructions: string;
-  inputs: Record<string, unknown>;
-  profiles: Record<string, Profile>;
-  base: string;
-  abortGraceMs: number;
-  resultLimit: number;
-  signal: AbortSignal;
-}): Promise<PlanSteps> {
-  const { planner, instructions, inputs, profiles, base, abortGraceMs, resultLimit, signal } =
-    options;
+export async function planWithPlanner(
+  planner: PlannerConfig,
+  instructions: string,
+  inputs: Record<string, unknown>,
+  profiles: Record<string, Profile>,
+  base: string,
+  abortGraceMs: number,
+  resultLimit: number,
+  maxSteps: number,
+  signal: AbortSignal,
+): Promise<PlanSteps> {
   const plannerArgs = plannerArgsWithNoTools(planner.profile.args);
   if (plannerArgs === undefined)
     throw plannerFailure(
@@ -97,7 +105,7 @@ export async function planWithPlanner(options: {
       env: planner.profile.env ?? process.env,
       cliPath: path.resolve(profileBase, planner.profile.cliPath ?? defaultCliPath),
     },
-    plannerPrompt(instructions, inputs, Object.keys(profiles)),
+    plannerPrompt(instructions, inputs, Object.keys(profiles), maxSteps),
     planner.deadlineMs,
     signal,
     () => {},
@@ -129,7 +137,7 @@ export async function planWithPlanner(options: {
     );
   let steps: PlanSteps;
   try {
-    steps = validatePlan(parsed.steps, profiles);
+    steps = validatePlan(parsed.steps, profiles, maxSteps);
   } catch (cause) {
     throw cause instanceof RunFailure
       ? attemptFailure("invalid_plan", cause.message, { code: cause.code })

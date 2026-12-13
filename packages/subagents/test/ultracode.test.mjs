@@ -39,7 +39,8 @@ async function fixture({
       if (
         body.includes(PLAN_MARK) ||
         body.includes("on Linux, check the build") ||
-        body.includes("skipper audits the changelog")
+        body.includes("skipper audits the changelog") ||
+        body.includes("Instructions:\\nskip")
       ) {
         plannerBodies.push(body);
         setTimeout(() => res.end(sse(plannerContent)), plannerDelayMs);
@@ -92,6 +93,10 @@ function host(
     codingArgs,
     plannerArgs,
     activeRuns,
+    maxSteps,
+    parallelSteps,
+    stepDeadlineMs,
+    resultLimitBytes,
   } = {},
 ) {
   const baseProfile = profileFor(fixtureDirectory);
@@ -108,6 +113,10 @@ function host(
     ...(planner ? { plannerProfile: "planner" } : {}),
     ...(ultracodePlanner ? { ultracodePlannerProfile: "planner" } : {}),
     ...(activeRuns !== undefined ? { activeRuns } : {}),
+    ...(maxSteps !== undefined ? { maxSteps } : {}),
+    ...(parallelSteps !== undefined ? { parallelSteps } : {}),
+    ...(stepDeadlineMs !== undefined ? { stepDeadlineMs } : {}),
+    ...(resultLimitBytes !== undefined ? { resultLimitBytes } : {}),
     abortGraceMs: 300,
   })({
     registerTool(tool) {
@@ -273,12 +282,12 @@ test("/ultracode launches one background workflow from the request text", {
   }
 });
 
-test("/ultracode reports usage for empty input and a bare skip", { timeout: 20_000 }, async () => {
+test("/ultracode reports usage for empty input", { timeout: 20_000 }, async () => {
   const f = await fixture();
   try {
     const h = host(f.directory);
     await h.sessionStart();
-    for (const text of ["", "   ", "skip"]) {
+    for (const text of ["", "   "]) {
       await h.command("ultracode", text);
       const notification = h.notifications.at(-1);
       expect(envelope(notification)).toMatchObject({
@@ -332,7 +341,7 @@ test("/ultracode launches requests that merely start with reserved words", {
   try {
     const h = host(f.directory);
     await h.sessionStart();
-    for (const text of ["on Linux, check the build", "skipper audits the changelog"]) {
+    for (const text of ["on Linux, check the build", "skipper audits the changelog", "skip"]) {
       await h.command("ultracode", text);
       const launch = envelope(h.notifications.at(-1));
       expect(launch).toMatchObject({
@@ -344,7 +353,7 @@ test("/ultracode launches requests that merely start with reserved words", {
       expect(f.plannerBodies.at(-1)).toContain(text);
       expect(await waitForState(h, launch.result.id)).toBe("completed");
     }
-    expect(f.codingRequests()).toBe(2);
+    expect(f.codingRequests()).toBe(3);
   } finally {
     await f.close();
   }
@@ -598,6 +607,105 @@ test("settledStatus refuses a terminal journal whose dispatched attempt never se
     state: "failed",
     steps: [{ state: "failed_observed" }, { state: "pending" }],
   });
+});
+
+test("workflow limit overrides accept their bounds and reject one past them", async () => {
+  const f = await fixture();
+  try {
+    host(f.directory, {
+      maxSteps: 64,
+      stepDeadlineMs: 3_600_000,
+      resultLimitBytes: 64 * 1024 * 1024,
+    });
+    host(f.directory, { maxSteps: 1, parallelSteps: 1, stepDeadlineMs: 1, resultLimitBytes: 1 });
+    expect(() => host(f.directory, { maxSteps: 65 })).toThrow("Invalid workflow step limit");
+    expect(() => host(f.directory, { maxSteps: 0 })).toThrow("Invalid workflow step limit");
+    expect(() => host(f.directory, { stepDeadlineMs: 3_600_001 })).toThrow(
+      "Invalid workflow step deadline",
+    );
+    expect(() => host(f.directory, { stepDeadlineMs: 0 })).toThrow(
+      "Invalid workflow step deadline",
+    );
+    expect(() => host(f.directory, { resultLimitBytes: 64 * 1024 * 1024 + 1 })).toThrow(
+      "Invalid workflow result limit",
+    );
+    expect(() => host(f.directory, { resultLimitBytes: 0 })).toThrow(
+      "Invalid workflow result limit",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("results paginate by cursor and limit and filter by step and attempt", {
+  timeout: 20_000,
+}, async () => {
+  const steps = [
+    { id: "a", prompt: "first", profile: "coding", dependsOn: [] },
+    { id: "b", prompt: "second", profile: "coding", dependsOn: ["a"] },
+  ];
+  const f = await fixture({ plannerContent: JSON.stringify({ steps }) });
+  try {
+    const h = host(f.directory);
+    await h.sessionStart();
+    await h.command("ultracode", `${PLAN_MARK} summarize the repository`);
+    const launch = envelope(h.notifications[0]);
+    const id = launch.result.id;
+    await until(async () => h.notifications[1]);
+    const results = (params) => h.call({ version: 1, action: "results", params });
+
+    const firstPage = await results({ id, limit: 1 });
+    expect(firstPage.details.result.items).toHaveLength(1);
+    expect(firstPage.details.result.items[0].stepId).toBe("a");
+    expect(firstPage.details.result.nextCursor).toBe("1");
+    const secondPage = await results({ id, cursor: firstPage.details.result.nextCursor });
+    expect(secondPage.details.result.items).toHaveLength(1);
+    expect(secondPage.details.result.items[0].stepId).toBe("b");
+    expect(secondPage.details.result.nextCursor).toBeUndefined();
+
+    const byStep = await results({ id, stepId: "b" });
+    expect(byStep.details.result.items.map((item) => item.stepId)).toEqual(["b"]);
+    const attemptId = byStep.details.result.items[0].attemptId;
+    const byAttempt = await results({ id, attemptId });
+    expect(byAttempt.details.result.items).toHaveLength(1);
+    expect(byAttempt.details.result.items[0].attemptId).toBe(attemptId);
+
+    const bogus = await results({ id, cursor: "not-a-cursor" });
+    expect(bogus.details.error.code).toBe("invalid_request");
+  } finally {
+    await f.close();
+  }
+});
+
+test("workflow admission accepts JSON nesting past the direct-call depth but not past 128 levels", {
+  timeout: 20_000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const h = host(f.directory);
+    await h.sessionStart();
+    const nest = (levels) => {
+      let value = "leaf";
+      for (let i = 0; i < levels; i++) value = { nested: value };
+      return value;
+    };
+    const launchWith = (inputs) =>
+      h.call({
+        version: 1,
+        action: "launch",
+        params: {
+          scope: "project",
+          source: { kind: "oneOff", instructions: `${PLAN_MARK} summarize`, inputs },
+        },
+      });
+    const accepted = await launchWith({ deep: nest(40) });
+    expect(accepted.details.result.planStatus).toBe("ready");
+    const rejected = await launchWith({ deep: nest(200) });
+    expect(rejected.details.error.code).toBe("invalid_request");
+    expect(f.plannerRequests()).toBe(1);
+  } finally {
+    await f.close();
+  }
 });
 
 test("workflow journals reject unknown outcome kinds", {
