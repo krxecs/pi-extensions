@@ -21,6 +21,7 @@ import { removeDirectory } from "./cleanup.mjs";
 import { expectPiDifferential } from "./differential.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sse } from "./sse.mjs";
 
 // Mirrors the launch resolution: the harness profile configures no explicit CLI, so a launch
 // freezes the default RPC entry CLI. Seeded journals carry the same resolved absolute path,
@@ -38,13 +39,7 @@ async function fixture(delayMs = 0) {
   const server = createServer((_req, res) => {
     requests++;
     res.writeHead(200, { "content-type": "text/event-stream" });
-    setTimeout(
-      () =>
-        res.end(
-          `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "smoke-model", choices: [{ index: 0, delta: { role: "assistant", content: "BACKGROUND_OK" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
-        ),
-      delayMs,
-    );
+    setTimeout(() => res.end(sse("BACKGROUND_OK")), delayMs);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   await writeSmokeProvider(agentDir, server.address().port);

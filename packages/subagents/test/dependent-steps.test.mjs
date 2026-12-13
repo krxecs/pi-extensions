@@ -7,6 +7,7 @@ import { createSubagentsExtension } from "../dist/index.mjs";
 import { removeDirectory } from "./cleanup.mjs";
 import { writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sse } from "./sse.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -16,9 +17,6 @@ const promptText = (body) => {
   const message = parsed.messages.at(-1);
   return message.content.map((part) => part.text ?? "").join("");
 };
-const sse = (content) =>
-  `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "smoke-model", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
-
 /**
  * Fixture server routing coding-step requests by a `[route:<name>]` marker in the
  * prompt body. Per-route config: {content?, delayMs?, status?, gated?}. Gated routes
@@ -120,6 +118,7 @@ function host(fixtureDirectory, config = {}) {
     },
   });
   return {
+    profile,
     async call(input) {
       return tools.get("workflow").execute("call", input, undefined, undefined, context());
     },
@@ -555,6 +554,42 @@ test("a sibling settle hands the last shared slot to a parked step of the same r
       { id: "a", state: "succeeded_observed" },
       { id: "b", state: "succeeded_observed" },
     ]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a profile changed while a step waits is rejected at the dispatch fence", {
+  timeout: 30000,
+}, async () => {
+  const f = await fixture({ routes: { a: { gated: true } } });
+  try {
+    await writeSavedDefinition(
+      f.directory,
+      dagDefinition("chain", [step("a", "[route:a] first"), step("b", "second")]),
+    );
+    const h = host(f.directory, { childSlots: 1, capacityWaitMs: 30_000 });
+    const run = await h.call(launchSaved("chain"));
+    expect(run.details.ok).toBe(true);
+    expect(
+      await until(async () => (f.inFlight() === 1 ? true : undefined), { attempts: 200 }),
+    ).toBe(true);
+    expect(
+      await statusUntil(h, run.details.result.id, (s) =>
+        s.steps?.some((item) => item.id === "b" && item.state === "waiting_for_capacity"),
+      ),
+    ).toBeDefined();
+    // Replace the profile under the same name while step b is parked: the fence must
+    // refuse to dispatch b under the frozen settings instead of using the new profile.
+    h.profile.cliPath = path.join(f.directory, "swapped-pi");
+    f.open();
+    const settled = await settledStatus(h, run.details.result.id);
+    expect(settled.state).toBe("failed");
+    expect(settled.steps).toMatchObject([
+      { id: "a", state: "succeeded_observed" },
+      { id: "b", state: "failed_observed" },
+    ]);
+    expect(f.requests()).toBe(1);
   } finally {
     await f.close();
   }

@@ -1,5 +1,6 @@
 import { type Static, type TSchema, Type } from "typebox";
 import { Value } from "typebox/value";
+import { isJsonNumber } from "./object.js";
 import {
   type ChildRecord,
   type Config,
@@ -321,8 +322,7 @@ export function validateJSON(value: unknown) {
       budget -= Buffer.byteLength(item);
       return budget >= 0;
     }
-    if (typeof item === "number")
-      return Number.isFinite(item) && (!Number.isInteger(item) || Number.isSafeInteger(item));
+    if (typeof item === "number") return isJsonNumber(item);
     if (item === null || typeof item === "boolean") return true;
     if (!item || typeof item !== "object") return false;
     const array = Array.isArray(item);

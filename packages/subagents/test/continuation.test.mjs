@@ -8,6 +8,7 @@ import { createSubagentsExtension } from "../dist/index.mjs";
 import { removeDirectory } from "./cleanup.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sse } from "./sse.mjs";
 
 // Mirrors the launch resolution: the harness profile configures no explicit CLI, so a launch
 // freezes the default RPC entry CLI. Seeded journals carry the same resolved absolute path,
@@ -23,9 +24,6 @@ const promptText = (body) => {
   const message = parsed.messages.at(-1);
   return message.content.map((part) => part.text ?? "").join("");
 };
-const sse = (content) =>
-  `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "smoke-model", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
-
 /** Fixture server routing requests by a `[route:<name>]` marker in the prompt body. */
 async function fixture({ routes = {} } = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), "continuation-"));
@@ -563,6 +561,75 @@ test("continue rejects a run whose profile is no longer configured", {
       error: { code: "invalid_request" },
     });
     expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("continue rejects unavailable frozen tools before redispatch", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const id = "0e5f6a1b-3c4d-4e2f-ab1c-0d9e8f7a6b5c";
+    await seedJournal(f.directory, {
+      id,
+      state: "interrupted",
+      steps: [step("a", "first")],
+      attempts: [{ id: "attempt-a", stepId: "a", state: "pending", generation: 1 }],
+      settings: { tools: { allow: ["unavailable-tool"] } },
+    });
+    const h = host(f.directory);
+    const refused = await h.call(continueRequest(id));
+
+    expect(refused.details).toMatchObject({
+      version: 1,
+      action: "continue",
+      ok: false,
+      error: { code: "invalid_request", message: "Unavailable workflow tool: unavailable-tool" },
+    });
+    const journal = JSON.parse(
+      await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
+    );
+    expect(journal.state).toBe("interrupted");
+    expect(journal.attempts[0].state).toBe("pending");
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("takeover applies frozen profile tool filters instead of changed profile arguments", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const id = "1f6a7b2c-4d5e-4f30-bc2d-1e0f9a8b7c6d";
+    await seedJournal(f.directory, {
+      id,
+      state: "interrupted",
+      steps: [step("a", "first")],
+      attempts: [{ id: "attempt-a", stepId: "a", state: "pending", generation: 1 }],
+      settings: { tools: { deny: ["read"] } },
+    });
+    const profile = {
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model", "--exclude-tools", "write"],
+    };
+    const h = host(f.directory, { profiles: { coding: profile } });
+    const continued = await h.call(continueRequest(id));
+    expect(continued.details).toMatchObject({ ok: true, action: "continue" });
+    const settled = await settledStatus(h, id);
+    expect(settled.state).toBe("completed");
+    const journal = JSON.parse(
+      await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
+    );
+    expect(journal.attempts[0].effectiveSettings.tools).toEqual({ deny: ["read"] });
+    const request = JSON.parse(f.bodies[0]);
+    const toolNames = request.tools.map(({ function: tool }) => tool.name);
+    expect(toolNames).not.toContain("read");
+    expect(toolNames).toContain("write");
   } finally {
     await f.close();
   }

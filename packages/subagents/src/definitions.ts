@@ -5,7 +5,7 @@ import path from "node:path";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { stepOverrideReasons } from "./contract.js";
-import { isObjectLike } from "./object.js";
+import { isObjectLike, validateJsonNumbersAndDepth } from "./object.js";
 import { MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 
 export const MAX_PLAN_STEPS = 8;
@@ -103,11 +103,26 @@ function stringList(value: unknown, what: string): string[] {
   return [...value];
 }
 
+const MAX_SCHEMA_DEPTH = 64;
+const MAX_SCHEMA_JSON_DEPTH = MAX_SCHEMA_DEPTH * 2 + 1;
+
 /**
  * Validates the supported JSON-schema subset structurally, recursing into properties and items. Any keyword or type
  * outside the subset is rejected so a definition can never smuggle in a keyword this release silently ignores.
  */
 export function validateSchemaSubset(schema: unknown, what: string): void {
+  validateSchemaNode(schema, what, 0);
+  const numberCheck = validateJsonNumbersAndDepth(schema, MAX_SCHEMA_JSON_DEPTH);
+  if (!numberCheck.ok)
+    throw invalid(
+      numberCheck.reason === "depth"
+        ? `${what} exceeds the JSON nesting limit`
+        : `${what} contains an invalid JSON number`,
+    );
+}
+
+function validateSchemaNode(schema: unknown, what: string, depth: number): void {
+  if (depth > MAX_SCHEMA_DEPTH) throw invalid(`${what} exceeds the schema nesting limit`);
   if (!isObjectLike(schema)) throw invalid(`${what} must be a JSON schema object`);
   for (const keyword of Object.keys(schema)) {
     if (!SUPPORTED_SCHEMA_KEYWORDS.has(keyword))
@@ -124,12 +139,12 @@ export function validateSchemaSubset(schema: unknown, what: string): void {
   if (schema.properties !== undefined) {
     if (!isObjectLike(schema.properties)) throw invalid(`${what} properties must be an object`);
     for (const [name, nested] of Object.entries(schema.properties))
-      validateSchemaSubset(nested, `${what} property "${name}"`);
+      validateSchemaNode(nested, `${what} property "${name}"`, depth + 1);
   }
   if (schema.required !== undefined) stringList(schema.required, `${what} required`);
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean")
     throw invalid(`${what} additionalProperties must be a boolean`);
-  if (schema.items !== undefined) validateSchemaSubset(schema.items, `${what} items`);
+  if (schema.items !== undefined) validateSchemaNode(schema.items, `${what} items`, depth + 1);
   if (schema.enum !== undefined && !Array.isArray(schema.enum))
     throw invalid(`${what} enum must be an array`);
   for (const keyword of ["minimum", "maximum"] as const) {

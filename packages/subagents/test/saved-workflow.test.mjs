@@ -15,30 +15,32 @@ import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { removeDirectory } from "./cleanup.mjs";
-import { writeSavedDefinition } from "./saved-definitions.mjs";
+import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sse } from "./sse.mjs";
 
 async function fixture(delayMs = 0) {
   const directory = await mkdtemp(path.join(tmpdir(), "saved-workflow-"));
   const agentDir = path.join(directory, "agent");
   await mkdir(agentDir);
   let requests = 0;
-  const server = createServer((_req, res) => {
-    requests++;
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    setTimeout(
-      () =>
-        res.end(
-          `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "smoke-model", choices: [{ index: 0, delta: { role: "assistant", content: "BACKGROUND_OK" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
-        ),
-      delayMs,
-    );
+  const bodies = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      requests++;
+      bodies.push(body);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      setTimeout(() => res.end(sse("BACKGROUND_OK")), delayMs);
+    });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   await writeSmokeProvider(agentDir, server.address().port);
   return {
     directory,
     agentDir,
+    bodies,
     requests: () => requests,
     close: async () => {
       await new Promise((resolve) => server.close(resolve));
@@ -434,6 +436,129 @@ test("invalid launches reject before dispatch with no journal and no child", asy
       await expectRejected(h, f, envelope, code);
     }
     expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("valid step allowlists cannot hide unavailable run-level tool names", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeSavedDefinition(
+      f.directory,
+      savedDefinition({
+        name: "layered-invalid-tools",
+        settings: { tools: { allow: ["write"] } },
+      }),
+    );
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model"],
+    });
+    const refused = await h.call({
+      version: 1,
+      action: "launch",
+      params: {
+        scope: "project",
+        source: { kind: "saved", name: "layered-invalid-tools", inputs: { target: "t" } },
+        settings: { tools: { allow: ["unavailable-tool"] } },
+      },
+    });
+
+    expect(refused.details).toMatchObject({
+      ok: false,
+      error: { code: "invalid_request", message: "Unavailable workflow tool: unavailable-tool" },
+    });
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("deep schema enums fail with a typed validation error", async () => {
+  const f = await fixture();
+  try {
+    let nested = "deep";
+    for (let i = 0; i < 140; i++) nested = { value: nested };
+    await writeSavedDefinition(
+      f.directory,
+      savedDefinition({
+        name: "deep-enum",
+        inputSchema: {
+          type: "object",
+          properties: { target: { type: "string" } },
+          required: ["target"],
+          additionalProperties: false,
+        },
+        source: {
+          kind: "dag",
+          plan: {
+            version: 1,
+            steps: [step("only", { outputSchema: { enum: [nested] } })],
+          },
+        },
+      }),
+    );
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model"],
+    });
+    const refused = await h.call(launchSaved("deep-enum"));
+    expect(refused.details).toMatchObject({
+      ok: false,
+      error: {
+        code: "invalid_request",
+        message: "Workflow step 1 outputSchema exceeds the JSON nesting limit",
+      },
+    });
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("profile tool filters are frozen in status and applied to child RPC", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeFile(
+      path.join(f.agentDir, "settings.json"),
+      JSON.stringify({ defaultTools: ["read", "grep"] }),
+    );
+    await writeSavedDefinition(
+      f.directory,
+      savedDefinition({
+        name: "profile-tools",
+        inputSchema: {
+          type: "object",
+          properties: { target: { type: "string" } },
+          required: ["target"],
+          additionalProperties: false,
+        },
+      }),
+    );
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model", "--exclude-tools", "read"],
+    });
+    const launched = await h.call(launchSaved("profile-tools"));
+    expect(launched.details).toMatchObject({ ok: true });
+    const status = await waitForStatus(h, launched.details.result.id);
+    expect(status.details.result.effectiveSettings.tools).toEqual({
+      allow: ["grep"],
+      deny: ["read"],
+    });
+    const request = JSON.parse(f.bodies[0]);
+    const toolNames = request.tools.map(({ function: tool }) => tool.name);
+    expect(toolNames).not.toContain("read");
+    expect(toolNames).not.toContain("write");
+    expect(toolNames).toContain("grep");
   } finally {
     await f.close();
   }

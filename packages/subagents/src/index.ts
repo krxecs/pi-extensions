@@ -18,7 +18,7 @@ import {
 import { MAX_PLAN_STEPS } from "./definitions.js";
 import { claimRequestBus, subscribeRequests } from "./event-api.js";
 import { publishFacade } from "./facade.js";
-import type { PlannerConfig } from "./planner.js";
+import { type PlannerConfig, plannerArgsWithNoTools } from "./planner.js";
 import {
   type ChildRecord,
   type Config,
@@ -27,7 +27,12 @@ import {
   RunFailure,
   RunService,
 } from "./service.js";
-import { JOURNAL_QUOTA_DEFAULT_BYTES, type WorkflowReply, WorkflowService } from "./workflow.js";
+import {
+  JOURNAL_QUOTA_DEFAULT_BYTES,
+  type PlanningAccess,
+  type WorkflowReply,
+  WorkflowService,
+} from "./workflow.js";
 
 export type {
   Method,
@@ -60,6 +65,23 @@ const toolResult = (operation: () => Promise<unknown> | unknown) =>
       (value) => reply(value),
       (cause) => reply({ error: runError(cause) }, true),
     );
+
+/**
+ * The /ultracode parser. `on`, `off`, and `skip <request>` are session-routing forms
+ * reserved for the routing issue: they are refused here rather than launched as request
+ * text. Everything else is the request, trimmed and preserved verbatim; a bare `skip`
+ * carries no request and reports usage like empty input.
+ */
+const parseUltracode = (args: string) => {
+  const trimmed = args.trim();
+  if (!trimmed) return { kind: "empty" as const };
+  const [first, ...rest] = trimmed.split(/\s+/);
+  if (first === "skip")
+    return rest.length === 0 ? { kind: "empty" as const } : { kind: "reserved" as const };
+  if ((first === "on" || first === "off") && rest.length === 0)
+    return { kind: "reserved" as const };
+  return { kind: "request" as const, request: trimmed };
+};
 
 function registerTools(
   pi: ExtensionAPI,
@@ -187,25 +209,31 @@ export function createSubagentsExtension(config: Config) {
     journalQuotaBytes > 10 * 1024 * 1024 * 1024
   )
     throw new Error("Invalid journal quota");
-  // The planner is trusted host configuration like every other profile; without it, instruction
-  // launches are refused rather than silently planned by an arbitrary profile.
+  // Planner profiles are trusted host configuration. `ultracodePlannerProfile` keeps the
+  // shipped shortcut explicit without enabling model-facing instruction launches by default.
+  if (
+    config.plannerProfile !== undefined &&
+    config.ultracodePlannerProfile !== undefined &&
+    config.plannerProfile !== config.ultracodePlannerProfile
+  )
+    throw new Error("Workflow and ultracode planner profiles must match");
+  const plannerProfileName = config.plannerProfile ?? config.ultracodePlannerProfile;
   let planner: PlannerConfig | undefined;
-  if (config.plannerProfile !== undefined) {
-    const plannerProfile = config.profiles[config.plannerProfile];
+  if (plannerProfileName !== undefined) {
+    const plannerProfile = config.profiles[plannerProfileName];
     if (!plannerProfile) throw new Error("Invalid planner profile");
-    if (
-      (plannerProfile.args ?? []).some(
-        (arg) => arg === "--tools" || arg === "-t" || arg.startsWith("--tools="),
-      )
-    )
-      throw new Error("Planner profile must not re-enable tools");
+    if (plannerArgsWithNoTools(plannerProfile.args) === undefined)
+      throw new Error(
+        "Planner profile arguments must parse --no-tools and must not load extensions",
+      );
     planner = {
-      name: config.plannerProfile,
+      name: plannerProfileName,
       profile: plannerProfile,
       deadlineMs: plannerDeadlineMs,
     };
   }
   return (pi: ExtensionAPI): void => {
+    const registerCommand = pi.registerCommand?.bind(pi);
     const releaseBus = claimRequestBus(pi.events);
     if (!releaseBus) return;
     // One shared pool bounds direct calls and workflow steps together; direct callers fail
@@ -253,8 +281,11 @@ export function createSubagentsExtension(config: Config) {
       input: unknown,
       ctx: ExtensionContext,
       signal?: AbortSignal,
-      human = false,
+      options: { human?: boolean; planningAccess?: PlanningAccess } = {},
     ): Promise<WorkflowReply> {
+      const human = options.human ?? false;
+      const planningAccess =
+        options.planningAccess ?? (config.plannerProfile !== undefined ? "enabled" : "disabled");
       const action =
         input && typeof input === "object" && "action" in input && typeof input.action === "string"
           ? input.action.slice(0, 256)
@@ -273,7 +304,7 @@ export function createSubagentsExtension(config: Config) {
         if (action && !workflowActions.has(action) && !(human && action === "recover"))
           throw new RunFailure("unsupported_method", "Unsupported workflow action");
         const request = checked(human ? workflowCommandParams : workflowParams, input);
-        return await workflows.action(request, ctx, session(ctx), signal);
+        return await workflows.action(request, ctx, session(ctx), signal, planningAccess);
       } catch (cause) {
         return { version: 1, action, ok: false, error: runError(cause) };
       }
@@ -305,26 +336,121 @@ export function createSubagentsExtension(config: Config) {
         return reply(response, !response.ok);
       },
     });
-    if (typeof pi.registerCommand === "function")
-      pi.registerCommand("workflow", {
-        description: "Control a workflow using a JSON version-1 action envelope",
-        handler: async (args, ctx) => {
-          let response: WorkflowReply;
-          try {
-            response = await workflow(JSON.parse(args), ctx, undefined, true);
-          } catch {
-            response = {
+    registerCommand?.("workflow", {
+      description: "Control a workflow using a JSON version-1 action envelope",
+      handler: async (args, ctx) => {
+        let response: WorkflowReply;
+        try {
+          response = await workflow(JSON.parse(args), ctx, undefined, { human: true });
+        } catch {
+          response = {
+            version: 1,
+            action: "",
+            ok: false,
+            error: { code: "invalid_request", message: "Expected a JSON workflow action" },
+          };
+        }
+        ctx.ui.notify(JSON.stringify(response), response.ok ? "info" : "error");
+      },
+    });
+    registerCommand?.("ultracode", {
+      description: "Launch one background workflow from an explicit request",
+      handler: async (args, ctx) => {
+        const parsed = parseUltracode(args);
+        let response: WorkflowReply;
+        if (parsed.kind === "request")
+          response = await workflow(
+            {
               version: 1,
-              action: "",
-              ok: false,
-              error: { code: "invalid_request", message: "Expected a JSON workflow action" },
-            };
-          }
-          ctx.ui.notify(JSON.stringify(response), response.ok ? "info" : "error");
-        },
-      });
+              action: "launch",
+              params: {
+                scope: "project",
+                source: { kind: "oneOff", instructions: parsed.request, inputs: {} },
+              },
+            },
+            ctx,
+            undefined,
+            { human: true, planningAccess: "enabled" },
+          );
+        else
+          response = {
+            version: 1,
+            action: "launch",
+            ok: false,
+            error:
+              parsed.kind === "reserved"
+                ? {
+                    code: "unsupported_capability",
+                    message:
+                      "Session routing is not available; /ultracode launches one explicit request only",
+                  }
+                : { code: "invalid_request", message: "Expected a request to launch" },
+          };
+        ctx.ui.notify(
+          response.ok
+            ? JSON.stringify(response)
+            : `${JSON.stringify(response)}\nNo workflow steps started; nothing is retried or replayed automatically. Normal Pi remains an explicit separate choice.`,
+          response.ok ? "info" : "error",
+        );
+        if (response.ok && response.action === "launch") {
+          const runId = response.result.id;
+          void workflows
+            .settledStatus(runId, ctx)
+            .then((status) => {
+              if (unloaded) return;
+              if (!status) {
+                ctx.ui.notify(
+                  JSON.stringify({
+                    version: 1,
+                    action: "status",
+                    ok: false,
+                    error: { code: "unknown_run", message: "Workflow status is unavailable" },
+                  }),
+                  "error",
+                );
+                return;
+              }
+              const report = {
+                version: 1,
+                action: "status" as const,
+                ok: true as const,
+                result: status,
+              };
+              const completed = status.state === "completed";
+              const message = completed
+                ? JSON.stringify(report)
+                : `${JSON.stringify(report)}\nThe run ended in state ${status.state}; work may already have had effects. Nothing was retried or replayed automatically. Inspect attempts with /workflow; resubmitting in normal Pi is a separate choice.`;
+              try {
+                ctx.ui.notify(message, completed ? "info" : "error");
+              } catch {
+                // The session runtime may have been replaced before the run settled; the
+                // durable journal remains the report of record.
+              }
+            })
+            .catch((cause) => {
+              if (unloaded) return;
+              try {
+                ctx.ui.notify(
+                  `${JSON.stringify({
+                    version: 1,
+                    action: "status",
+                    ok: false,
+                    error: runError(cause),
+                  })}\nThe run was launched and work may already have had effects, but its final status is unavailable above. Nothing was retried or replayed automatically. Inspect attempts with /workflow; resubmitting in normal Pi is a separate choice.`,
+                  "error",
+                );
+              } catch {
+                // The session runtime may have been replaced; the durable journal remains the report of record.
+              }
+            });
+        }
+      },
+    });
   };
 }
 export default function subagents(pi: ExtensionAPI): void {
-  createSubagentsExtension({ profiles: { coding: { cwd: process.cwd() } } })(pi);
+  createSubagentsExtension({
+    profiles: { coding: { cwd: process.cwd() } },
+    ultracodePlannerProfile: "coding",
+  })(pi);
 }

@@ -12,8 +12,15 @@ import {
   rm,
   stat,
 } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
-import { type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+  CONFIG_DIR_NAME,
+  type ExtensionContext,
+  getAgentDir,
+  parseArgs,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import type { ChildCapacity } from "./capacity.js";
@@ -36,6 +43,8 @@ import {
   type WorkflowScope,
   type WorkflowStep,
 } from "./definitions.js";
+import { isObjectLike, validateJsonNumbersAndDepth } from "./object.js";
+import { hasExplicitExtensionArgument, hasPiArgumentErrors } from "./pi-args.js";
 import { type PlannerConfig, planWithPlanner } from "./planner.js";
 import { MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 import {
@@ -60,6 +69,7 @@ export type WorkflowAttemptState =
 type WorkflowRunState = "active" | "interrupted" | "completed" | "failed" | "stopping" | "stopped";
 type Launch = Extract<WorkflowRequest, { action: "launch" }>["params"];
 type Scope = Launch["scope"];
+export type PlanningAccess = "enabled" | "disabled";
 export type WorkflowReply =
   | Awaited<ReturnType<WorkflowService["action"]>>
   | { version: 1; action: string; ok: false; error: RunError };
@@ -147,6 +157,9 @@ type Active = {
   resumed?: boolean;
 };
 const resultLimit = 1024 * 1024;
+const childTools = new Set(["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"]);
+// Pi 1.7.0's built-in startup selection when no settings layer overrides defaultTools.
+const defaultChildTools = ["read", "bash", "edit", "write"];
 /** Shipped durable journal quota; the acceptance contract pins the 100 MiB boundary. */
 export const JOURNAL_QUOTA_DEFAULT_BYTES = 100 * 1024 * 1024;
 /** Run states whose journals quota pressure may evict; never active, stopping, or interrupted. */
@@ -165,6 +178,138 @@ const deadlineMs = 600_000;
 const plannerSlots = 2;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+const isUnknownRun = (error: unknown): error is RunFailure =>
+  error instanceof RunFailure && error.code === "unknown_run";
+function validateAvailableTools(
+  policy: ToolPolicy | undefined,
+  source: "request" | "planner" = "request",
+): void {
+  for (const name of [...(policy?.allow ?? []), ...(policy?.deny ?? [])]) {
+    if (childTools.has(name)) continue;
+    const message = `Unavailable workflow tool: ${name}`;
+    if (source === "planner")
+      throw new RunFailure("planner_failed", message, {
+        reason: "invalid_plan",
+        attemptState: "observed",
+      });
+    throw new RunFailure("invalid_request", message);
+  }
+}
+function sameStringList(actual: string[] | undefined, expected: string[] | undefined): boolean {
+  return actual === undefined
+    ? expected === undefined
+    : expected !== undefined &&
+        actual.length === expected.length &&
+        actual.every((name, index) => name === expected[index]);
+}
+function defaultToolsForProfile(profile: Profile, projectTrusted: boolean): string[] {
+  const env = profile.env ?? process.env;
+  const agentDir =
+    env.PI_CODING_AGENT_DIR ||
+    (profile.env === undefined ? getAgentDir() : path.join(homedir(), CONFIG_DIR_NAME, "agent"));
+  const configuredTools =
+    SettingsManager.create(profile.cwd, agentDir, { projectTrusted }).getDefaultTools() ??
+    defaultChildTools;
+  return configuredTools.filter((tool) => childTools.has(tool));
+}
+
+function effectiveToolPolicy(policy: ToolPolicy | undefined, defaultTools: string[]): ToolPolicy {
+  const deny = policy?.deny ?? [];
+  const allow = (policy?.allow ?? defaultTools).filter((tool) => !deny.includes(tool));
+  return { allow, ...(deny.length > 0 ? { deny } : {}) };
+}
+
+function parseProfileToolPolicy(profile: Profile): ToolPolicy | undefined {
+  const args = profile.args ?? [];
+  const parsed = parseArgs([...args]);
+  if (hasExplicitExtensionArgument(args))
+    throw new RunFailure("invalid_request", "Workflow profiles cannot load extensions");
+  if (
+    hasPiArgumentErrors(parsed.diagnostics) ||
+    ["tools", "exclude-tools", "no-tools", "no-builtin-tools"].some((flag) =>
+      parsed.unknownFlags.has(flag),
+    )
+  )
+    throw new RunFailure("invalid_request", "Workflow profile has invalid tool arguments");
+  const allow = parsed.tools ?? (parsed.noTools ? [] : undefined);
+  const deny = [...(parsed.excludeTools ?? []), ...(parsed.noBuiltinTools ? [...childTools] : [])];
+  const uniqueDeny = [...new Set(deny)];
+  if (allow === undefined && uniqueDeny.length === 0) return undefined;
+  return {
+    ...(allow !== undefined ? { allow } : {}),
+    ...(uniqueDeny.length > 0 ? { deny: uniqueDeny } : {}),
+  };
+}
+function policyProfileArgs(profile: Profile, policy: ToolPolicy | undefined): string[] {
+  const args = [...(profile.args ?? [])];
+  validateAvailableTools(parseProfileToolPolicy(profile));
+  const configured = parseArgs(args);
+  const denyAll =
+    policy?.deny?.length === childTools.size &&
+    [...childTools].every((tool) => policy.deny?.includes(tool));
+  if (
+    (policy === undefined &&
+      (configured.tools !== undefined ||
+        (configured.excludeTools?.length ?? 0) > 0 ||
+        configured.noTools === true ||
+        configured.noBuiltinTools === true)) ||
+    (policy?.allow === undefined &&
+      (configured.tools !== undefined || configured.noTools === true)) ||
+    (configured.noBuiltinTools === true && policy?.allow?.length !== 0 && !denyAll)
+  )
+    throw new RunFailure("invalid_request", "Workflow profile tool policy changed since launch");
+  if (policy === undefined) return args;
+  validateAvailableTools(policy);
+  if (args.includes("--"))
+    throw new RunFailure(
+      "invalid_request",
+      "Workflow profile arguments prevent tool policy flags from being parsed",
+    );
+  // Replace the profile's own tool-selection flags with the resolved policy instead of
+  // appending alongside them: Pi 1.7.0 keeps an earlier --tools even when --no-tools
+  // follows, so appending alone would retain tools the resolved policy denies.
+  const stripAllowFlags = policy.allow !== undefined;
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === undefined) continue;
+    if (stripAllowFlags && (arg === "--tools" || arg === "-t")) {
+      index++;
+      continue;
+    }
+    if (arg === "--exclude-tools" || arg === "-xt") {
+      index++;
+      continue;
+    }
+    if (
+      stripAllowFlags &&
+      (arg === "--no-tools" || arg === "-nt" || arg === "--no-builtin-tools" || arg === "-nbt")
+    )
+      continue;
+    kept.push(arg);
+  }
+  const appended: string[] = [];
+  if (policy.allow !== undefined) {
+    if (policy.allow.length === 0) appended.push("--no-tools");
+    else appended.push("--tools", policy.allow.join(","));
+  }
+  appended.push("--exclude-tools", (policy.deny ?? []).join(","));
+  kept.push(...appended);
+
+  const parsed = parseArgs(kept);
+  if (
+    hasPiArgumentErrors(parsed.diagnostics) ||
+    (policy.allow?.length === 0 ? parsed.noTools !== true : parsed.noTools === true) ||
+    !sameStringList(parsed.tools, policy.allow?.length === 0 ? undefined : policy.allow) ||
+    !sameStringList(parsed.excludeTools, policy.deny ?? []) ||
+    !sameStringList(parsed.resumeFlags.slice(-appended.length), appended)
+  )
+    throw new RunFailure(
+      "invalid_request",
+      "Workflow profile arguments prevent tool policy flags from being parsed",
+    );
+  return kept;
+}
 const now = () => new Date().toISOString();
 const success = <A extends string, R>(action: A, result: R) =>
   ({ version: 1, action, ok: true, result }) as const;
@@ -209,7 +354,10 @@ function isAttemptRecord(attempt: unknown): attempt is StepAttempt {
   return (
     typeof record.id === "string" &&
     typeof record.stepId === "string" &&
-    ATTEMPT_STATES.has(record.state as WorkflowAttemptState)
+    ATTEMPT_STATES.has(record.state as WorkflowAttemptState) &&
+    (record.observation === undefined ||
+      (isObjectLike(record.observation) &&
+        (record.observation.kind === "observed" || record.observation.kind === "uncertain")))
   );
 }
 /** The newest attempt for a step; recovery decisions can append attempts after the first. */
@@ -238,36 +386,42 @@ const isCurrentUncertain = (
   return attempt?.state === "uncertain" && currentAttempt(journal, stepId)?.id === attemptId;
 };
 
-/** Attested attempts carry human-attested provenance; everything else reads as observed. */
-const provenanceOf = (attempt: StepAttempt): "observed" | "attested" =>
-  attempt.attestation === undefined ? "observed" : "attested";
-
-// Strict-JSON guard mirroring the RPC record validator: non-finite or precision-losing
-// numbers are not valid workflow data. JSON.stringify would silently rewrite them as null,
-// so they are rejected at validation instead of surfacing as altered verified results.
-function invalidJsonNumber(value: unknown): boolean {
-  if (typeof value === "number")
-    return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value));
-  if (Array.isArray(value)) return value.some(invalidJsonNumber);
-  if (value !== null && typeof value === "object")
-    return Object.values(value as Record<string, unknown>).some(invalidJsonNumber);
-  return false;
-}
+/** Attested attempts carry human provenance; otherwise preserve the observed RPC outcome kind. */
+const isAttested = (attempt: Pick<StepAttempt, "attestation">) => attempt.attestation !== undefined;
+const provenanceOf = (attempt: StepAttempt): "observed" | "attested" | "uncertain" => {
+  if (isAttested(attempt)) return "attested";
+  switch (attempt.observation?.kind ?? "observed") {
+    case "observed":
+      return "observed";
+    case "uncertain":
+      return "uncertain";
+    default:
+      throw new RunFailure("invalid_state", "Workflow attempt has an invalid outcome kind");
+  }
+};
 
 /** Strict-JSON parse shared by prerequisite and schema validation: malformed JSON and
  * precision-losing numbers are rejected before the value is used. */
 const strictParseJson = (
   raw: string,
-): { ok: true; value: unknown } | { ok: false; reason: "json" | "number" } => {
+): { ok: true; value: unknown } | { ok: false; reason: "json" | "number" | "depth" } => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
     return { ok: false, reason: "json" };
   }
-  if (invalidJsonNumber(parsed)) return { ok: false, reason: "number" };
+  const numberCheck = validateJsonNumbersAndDepth(parsed);
+  if (!numberCheck.ok) return { ok: false, reason: numberCheck.reason };
   return { ok: true, value: parsed };
 };
+const strictJsonErrorText = {
+  json: "is not valid JSON",
+  depth: "exceeds the JSON nesting limit",
+  number: "contains an invalid JSON number",
+} as const;
+const strictJsonErrorMessage = (subject: string, reason: keyof typeof strictJsonErrorText) =>
+  `${subject} ${strictJsonErrorText[reason]}`;
 
 async function exists(file: string) {
   try {
@@ -640,6 +794,10 @@ export class WorkflowService {
     private journalQuotaBytes: number,
   ) {}
 
+  private assertNotClosing() {
+    if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
+  }
+
   private scopes(ctx: ExtensionContext): Scope[] {
     return ctx.isProjectTrusted?.() ? ["project", "user"] : ["user"];
   }
@@ -782,8 +940,8 @@ export class WorkflowService {
           throw new RunFailure("unauthorized", "Workflow workspace is no longer trusted");
         // Re-resolve the step's workspace request exactly as launch did — the step's own
         // request, else the recorded run-level request — and require it to still point at the
-        // frozen workspace. Tool policy is declarative with no inventory to check against;
-        // the frozen effective tools ride along untouched in the settings below.
+        // frozen workspace. Frozen tool policies are validated against the Pi child inventory
+        // before they are applied at dispatch.
         const cwdRequest = step.settings?.cwd ?? journal.cwdRequest;
         const profileBase = await realpath(configured.cwd);
         const revalidated = await resolveStepCwd(cwdRequest, base, profileBase);
@@ -794,6 +952,7 @@ export class WorkflowService {
           args: [...(configured.args ?? [])],
           env: { ...(configured.env ?? process.env) },
         };
+        profile.args = policyProfileArgs(profile, frozen.tools);
         // The frozen settings are the run's record: dispatch uses the recorded CLI path so
         // status and journal stay honest about what the run authorized. Args and env are not
         // recorded in the journal, so they come from the current profile configuration.
@@ -824,8 +983,7 @@ export class WorkflowService {
       this.active.set(id, active);
       try {
         await persist(lease, journal);
-        if (this.closing)
-          throw new RunFailure("invalid_state", "Workflow service is shutting down");
+        this.assertNotClosing();
       } catch (error) {
         this.active.delete(id);
         throw error;
@@ -939,7 +1097,7 @@ export class WorkflowService {
       try {
         return { location, journal: await load(location, id) };
       } catch (error) {
-        if (!(error instanceof RunFailure) || error.code !== "unknown_run") throw error;
+        if (!isUnknownRun(error)) throw error;
       }
     }
     throw new RunFailure("unknown_run", "Unknown workflow run");
@@ -949,7 +1107,8 @@ export class WorkflowService {
     request: Launch,
     ctx: ExtensionContext,
     sessionId: string,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    planningAccess: PlanningAccess,
   ) {
     const { scope, source, settings: runSettings } = structuredClone(request);
     // Authorize the scope and validate caller-controlled inputs and settings before any model
@@ -957,9 +1116,18 @@ export class WorkflowService {
     if (scope === "project" && !ctx.isProjectTrusted?.())
       throw new RunFailure("unauthorized", "Project workflow storage requires a trusted project");
     const runTools = validateToolPolicy(runSettings?.tools, "Workflow run settings.tools");
+    validateAvailableTools(runTools);
     const inputs = source.inputs;
     if (Buffer.byteLength(JSON.stringify(inputs)) > MAX_INPUT_BYTES)
       throw new RunFailure("invalid_request", "Workflow inputs exceed the size limit");
+    const planInstructions = (instructions: string) => {
+      if (planningAccess === "disabled")
+        throw new RunFailure(
+          "unsupported_capability",
+          "Workflow planning is available only through /ultracode",
+        );
+      return this.plan(instructions, inputs, ctx, scope, signal);
+    };
     // Fail fast on the active-run cap before definition lookup or planning work. The check
     // and the reservation are synchronous, so concurrent launches cannot double-book.
     if (this.active.size + this.launching >= this.activeRuns)
@@ -970,6 +1138,7 @@ export class WorkflowService {
       let definitionBytes: Buffer | undefined;
       let inputSchema: Record<string, unknown>;
       let steps: PlanSteps;
+      let plannerGenerated = false;
       if (source.kind === "saved") {
         if (!DEFINITION_NAME.test(source.name))
           throw new RunFailure("invalid_request", "Invalid workflow definition name");
@@ -1004,13 +1173,15 @@ export class WorkflowService {
         validateInputs(inputs, inputSchema);
         if (definition.source.kind === "instructions") {
           // Saved instructions skip the predeclared plan and go through the bounded planner.
-          steps = await this.plan(definition.source.instructions, inputs, ctx, scope, signal);
+          plannerGenerated = true;
+          steps = await planInstructions(definition.source.instructions);
         } else {
           steps = definition.source.plan.steps;
         }
       } else {
         inputSchema = {};
-        steps = await this.plan(source.instructions, inputs, ctx, scope, signal);
+        plannerGenerated = true;
+        steps = await planInstructions(source.instructions);
       }
       // Resolve every step's profile, workspace, and tool policy before any workflow state
       // exists: a per-step policy failure rejects the launch before journal creation.
@@ -1029,11 +1200,20 @@ export class WorkflowService {
         // Deny wins: denies union across the run and step layers, the most specific explicit
         // allowlist wins, and the effective allowlist subtracts the deny union. This is
         // declarative policy, not an OS sandbox.
-        const effectiveTools = resolveToolPolicy(runTools, step.settings?.tools);
+        validateAvailableTools(step.settings?.tools, plannerGenerated ? "planner" : "request");
+        const profileTools = parseProfileToolPolicy(configured);
+        const declaredTools = resolveToolPolicy(
+          resolveToolPolicy(profileTools, runTools),
+          step.settings?.tools,
+        );
         const cwdRequest = step.settings?.cwd ?? runSettings?.cwd;
         const profileBase = await realpath(configured.cwd);
         profile.cliPath = path.resolve(profileBase, profile.cliPath ?? defaultCliPath);
         profile.cwd = await resolveStepCwd(cwdRequest, base, profileBase);
+        const defaultTools = defaultToolsForProfile(profile, ctx.isProjectTrusted?.() === true);
+        validateAvailableTools({ allow: defaultTools });
+        const effectiveTools = effectiveToolPolicy(declaredTools, defaultTools);
+        profile.args = policyProfileArgs(profile, effectiveTools);
         resolved.set(step.id, {
           profile,
           environment,
@@ -1105,9 +1285,9 @@ export class WorkflowService {
       try {
         await persist(lease, journal);
         await assertLease(lease);
-        if (this.closing)
-          throw new RunFailure("invalid_state", "Workflow service is shutting down");
+        this.assertNotClosing();
         await enforceQuota(location.root, id, this.journalQuotaBytes);
+        this.assertNotClosing();
       } catch (error) {
         // A rejected launch leaves no journal behind: drop the freshly persisted file
         // (absent when persistence itself failed) and release the lease generation.
@@ -1149,18 +1329,18 @@ export class WorkflowService {
         "unsupported_capability",
         "Workflow planning requires a configured planner profile",
       );
-    if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
+    this.assertNotClosing();
     if (this.planning >= plannerSlots)
       throw new RunFailure("capacity_exceeded", "Workflow planner is at capacity");
-    const base =
-      scope === "project" ? await canonicalProjectRoot(ctx.cwd) : await realpath(ctx.cwd);
     this.planning++;
     const controller = new AbortController();
     this.planningControllers.add(controller);
     const relay = () => controller.abort();
-    signal?.addEventListener("abort", relay, { once: true });
-    if (signal?.aborted) controller.abort();
     try {
+      signal?.addEventListener("abort", relay, { once: true });
+      if (signal?.aborted) controller.abort();
+      const base =
+        scope === "project" ? await canonicalProjectRoot(ctx.cwd) : await realpath(ctx.cwd);
       const steps = await planWithPlanner({
         planner: this.planner,
         instructions,
@@ -1172,7 +1352,7 @@ export class WorkflowService {
         signal: controller.signal,
       });
       // A planner reply that lands after shutdown cannot start a run.
-      if (this.closing) throw new RunFailure("invalid_state", "Workflow service is shutting down");
+      this.assertNotClosing();
       return steps;
     } finally {
       signal?.removeEventListener("abort", relay);
@@ -1263,8 +1443,11 @@ export class WorkflowService {
           return true;
         });
         if (!dispatched) return;
-        // Final policy fence: revalidate the workspace immediately before dispatch so a
-        // workspace swapped in after validation cannot receive the child.
+        // Final policy fence: revalidate the workspace, profile, and frozen tool policy
+        // immediately before dispatch so a workspace, profile, or CLI swapped in after
+        // validation cannot receive the child under the frozen settings. Revalidation
+        // only checks the current profile against the frozen policy; the child still
+        // dispatches with the resolved snapshot, so nothing can widen past it.
         let dispatchWorkspace: string;
         try {
           dispatchWorkspace = await resolveStepCwd(
@@ -1272,18 +1455,37 @@ export class WorkflowService {
             resolved.base,
             resolved.profileBase,
           );
+          const currentProfile = Object.hasOwn(this.profiles, step.profile)
+            ? this.profiles[step.profile]
+            : undefined;
+          if (currentProfile === undefined || dispatchWorkspace !== resolved.settings.cwd)
+            throw new RunFailure(
+              "unauthorized",
+              "Workflow workspace policy changed before dispatch",
+            );
+          const currentBase = await realpath(currentProfile.cwd);
+          const currentCliPath = path.resolve(
+            currentBase,
+            currentProfile.cliPath ?? defaultCliPath,
+          );
+          if (currentBase !== resolved.profileBase || currentCliPath !== resolved.settings.cliPath)
+            throw new RunFailure("unauthorized", "Workflow profile policy changed before dispatch");
+          validateAvailableTools(resolved.settings.tools);
+          policyProfileArgs(
+            { ...currentProfile, args: [...(currentProfile.args ?? [])] },
+            resolved.settings.tools,
+          );
         } catch (error) {
-          await this.failStep(active, step, error);
-          return;
-        }
-        if (
-          dispatchWorkspace !== resolved.settings.cwd ||
-          !Object.hasOwn(this.profiles, step.profile)
-        ) {
           await this.failStep(
             active,
             step,
-            new RunFailure("unauthorized", "Workflow workspace policy changed before dispatch"),
+            error instanceof RunFailure && error.code === "unauthorized"
+              ? error
+              : new RunFailure(
+                  "unauthorized",
+                  "Workflow profile policy changed before dispatch",
+                  error instanceof RunFailure ? { reason: error.code } : undefined,
+                ),
           );
           return;
         }
@@ -1407,7 +1609,7 @@ export class WorkflowService {
       await serialize(active, async () => {
         if (active.journal.state !== "active") return;
         const current = currentAttempt(active.journal, step.id);
-        if (!current || current.state !== "pending") return;
+        if (current?.state !== "pending") return;
         current.state = "waiting_for_capacity";
         await persist(active.lease, active.journal);
       }).catch(() => {
@@ -1481,7 +1683,7 @@ export class WorkflowService {
     await serialize(active, async () => {
       if (active.journal.state !== "active") return;
       const attempt = currentAttempt(active.journal, step.id);
-      if (!attempt || attempt.state !== "waiting_for_capacity") return;
+      if (attempt?.state !== "waiting_for_capacity") return;
       attempt.state = "failed_observed";
       attempt.observation = {
         kind: "observed",
@@ -1527,7 +1729,7 @@ export class WorkflowService {
       }
       entries.push({
         stepId: ref.stepId,
-        provenance: provenanceOf(dependency),
+        provenance: isAttested(dependency) ? "attested" : "observed",
         value,
       });
     }
@@ -1543,9 +1745,7 @@ export class WorkflowService {
     if (!parsed.ok)
       throw new RunFailure(
         "result_invalid",
-        parsed.reason === "json"
-          ? "Verified prerequisite result is not valid JSON"
-          : "Verified prerequisite result contains an invalid JSON number",
+        strictJsonErrorMessage("Verified prerequisite result", parsed.reason),
       );
     return parsed.value;
   }
@@ -1553,10 +1753,7 @@ export class WorkflowService {
   private schemaViolation(step: WorkflowStep, raw: string) {
     if (step.outputSchema === undefined) return undefined;
     const parsed = strictParseJson(raw);
-    if (!parsed.ok)
-      return parsed.reason === "json"
-        ? "Workflow step result is not valid JSON"
-        : "Workflow step result contains an invalid JSON number";
+    if (!parsed.ok) return strictJsonErrorMessage("Workflow step result", parsed.reason);
     if (!Value.Check(step.outputSchema as TSchema, parsed.value))
       return "Workflow step result does not match the declared output schema";
     return undefined;
@@ -1673,6 +1870,62 @@ export class WorkflowService {
     return statusOf(active.journal);
   }
 
+  /**
+   * Command observer for a launched run: resolves with durable status after this service's
+   * in-process driver settles. Unknown runs return undefined; a live durable status is an error.
+   */
+  async settledStatus(
+    id: string,
+    ctx: ExtensionContext,
+  ): Promise<ReturnType<typeof statusOf> | undefined> {
+    const active = this.active.get(id);
+    if (active) await active.done;
+    try {
+      const { location, journal } = await this.locate(ctx, id);
+      if (unfinished(journal)) {
+        const snapshot = active?.journal ?? journal;
+        if (unfinished(snapshot)) {
+          const lease = active ? undefined : await latestLease(location.root, id);
+          if (active || !lease || !(await live(lease))) interrupt(snapshot);
+        }
+        const status = statusOf(snapshot);
+        throw new RunFailure("result_unavailable", "Durable workflow status is unavailable", {
+          id,
+          durable: false,
+          state: status.state,
+          steps: status.steps,
+        });
+      }
+      // A terminal run state alone does not settle its attempts: a sibling's final
+      // write can fail after the run state was persisted, leaving a dispatched
+      // attempt (running, waiting, or cancellation_requested) stale in the journal.
+      // Report durable status unavailable instead of presenting that stale attempt
+      // as the run's final outcome. Never-dispatched attempts (pending or waiting
+      // without intent) carry no child evidence and count as settled.
+      const unsettled = currentAttempts(journal).some(
+        (attempt) =>
+          !TERMINAL_STATES.has(attempt.state) &&
+          !(
+            (attempt.state === "pending" || attempt.state === "waiting_for_capacity") &&
+            attempt.intentAt === undefined
+          ),
+      );
+      if (unsettled) {
+        const status = statusOf(active?.journal ?? journal);
+        throw new RunFailure("result_unavailable", "Durable workflow status is unavailable", {
+          id,
+          durable: false,
+          state: status.state,
+          steps: status.steps,
+        });
+      }
+      return statusOf(journal);
+    } catch (error) {
+      if (isUnknownRun(error)) return undefined;
+      throw error;
+    }
+  }
+
   async shutdown() {
     this.closing = true;
     for (const controller of this.planningControllers) controller.abort();
@@ -1683,10 +1936,14 @@ export class WorkflowService {
     request: WorkflowCommand,
     ctx: ExtensionContext,
     sessionId: string,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    planningAccess: PlanningAccess,
   ) {
     if (request.action === "launch")
-      return success("launch", await this.launch(request.params, ctx, sessionId, signal));
+      return success(
+        "launch",
+        await this.launch(request.params, ctx, sessionId, signal, planningAccess),
+      );
     const { id } = request.params;
     if (!uuid.test(id)) throw new RunFailure("invalid_request", "Invalid workflow ID");
     const { location, journal } = await this.locate(ctx, id);

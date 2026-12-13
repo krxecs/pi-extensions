@@ -91,8 +91,10 @@ export type Config = {
   timeoutMs?: number;
   abortGraceMs?: number;
   directRecordTtlMs?: number;
-  /** Name of the profile that runs the bounded workflow planner; instruction launches are refused without it. */
+  /** Name of the profile that enables instruction planning through workflow actions. */
   plannerProfile?: string;
+  /** Name of the profile that enables instruction planning only for `/ultracode`. */
+  ultracodePlannerProfile?: string;
   /** Planning child deadline in milliseconds; defaults to 30 seconds. */
   plannerDeadlineMs?: number;
   /** Bounded wait for a shared child slot per workflow step; defaults to 60 seconds. */
