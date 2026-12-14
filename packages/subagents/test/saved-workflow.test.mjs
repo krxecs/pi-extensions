@@ -15,30 +15,32 @@ import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { removeDirectory } from "./cleanup.mjs";
-import { writeSavedDefinition } from "./saved-definitions.mjs";
+import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sse } from "./sse.mjs";
 
 async function fixture(delayMs = 0) {
   const directory = await mkdtemp(path.join(tmpdir(), "saved-workflow-"));
   const agentDir = path.join(directory, "agent");
   await mkdir(agentDir);
   let requests = 0;
-  const server = createServer((_req, res) => {
-    requests++;
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    setTimeout(
-      () =>
-        res.end(
-          `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "smoke-model", choices: [{ index: 0, delta: { role: "assistant", content: "BACKGROUND_OK" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
-        ),
-      delayMs,
-    );
+  const bodies = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk));
+    req.on("end", () => {
+      requests++;
+      bodies.push(body);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      setTimeout(() => res.end(sse("BACKGROUND_OK")), delayMs);
+    });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   await writeSmokeProvider(agentDir, server.address().port);
   return {
     directory,
     agentDir,
+    bodies,
     requests: () => requests,
     close: async () => {
       await new Promise((resolve) => server.close(resolve));
@@ -47,11 +49,11 @@ async function fixture(delayMs = 0) {
   };
 }
 
-function host(profile, trusted = true) {
+function host(profile, trusted = true, config = {}) {
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
-  createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300 })({
+  createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300, ...config })({
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
@@ -97,26 +99,19 @@ const savedLaunch = (name, inputs = {}) => ({
 });
 
 function definition(overrides = {}) {
-  return {
-    version: 1,
+  return savedDefinition({
     name: "review",
-    scope: "project",
     inputSchema: {
       type: "object",
       properties: { target: { type: "string" } },
       required: ["target"],
       additionalProperties: false,
     },
-    source: {
-      kind: "dag",
-      plan: {
-        version: 1,
-        steps: [{ id: "only", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] }],
-      },
-    },
     ...overrides,
-  };
+  });
 }
+
+const dagSource = (steps) => savedDefinition({ steps }).source;
 
 const journalPath = (directory, id) => path.join(directory, ".pixt", "workflows", `${id}.json`);
 
@@ -187,15 +182,9 @@ test("a saved single-step DAG completes without model planning and stays frozen 
     await writeSavedDefinition(
       f.directory,
       definition({
-        source: {
-          kind: "dag",
-          plan: {
-            version: 1,
-            steps: [
-              { id: "only", prompt: "Reply EDITED_INSTEAD", profile: "coding", dependsOn: [] },
-            ],
-          },
-        },
+        source: dagSource([
+          { id: "only", prompt: "Reply EDITED_INSTEAD", profile: "coding", dependsOn: [] },
+        ]),
       }),
     );
     const afterEdit = await h.call({ version: 1, action: "status", params: { id } });
@@ -219,18 +208,16 @@ const step = (id, extra = {}) => ({
 });
 
 function dagDefinition(name, steps, overrides = {}) {
-  return {
-    version: 1,
+  return savedDefinition({
     name,
-    scope: "project",
+    steps,
     inputSchema: {
       type: "object",
       properties: { target: { type: "string" } },
       required: ["target"],
     },
-    source: { kind: "dag", plan: { version: 1, steps } },
     ...overrides,
-  };
+  });
 }
 
 const launchSaved = (name, inputs = { target: "t" }) => savedLaunch(name, inputs);
@@ -242,6 +229,31 @@ async function expectRejected(h, f, envelope, code) {
   const journals = await readdir(path.join(f.directory, ".pixt", "workflows")).catch(() => null);
   expect(journals).toBe(null);
 }
+
+test("a one-byte result limit still leaves written journals readable", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeSavedDefinition(f.directory, definition());
+    const h = host(
+      {
+        cwd: f.directory,
+        env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+        args: ["--provider", "smoke", "--model", "smoke-model"],
+      },
+      true,
+      { resultLimitBytes: 1 },
+    );
+    const launched = await h.call(launchSaved("review", { target: "src" }));
+    expect(launched.details).toMatchObject({ ok: true });
+    const status = await waitForStatus(h, launched.details.result.id);
+    expect(status.details.ok).toBe(true);
+    expect(typeof status.details.result.state).toBe("string");
+  } finally {
+    await f.close();
+  }
+});
 
 test("a project definition wins a name collision with the user definition", {
   timeout: 15000,
@@ -255,10 +267,7 @@ test("a project definition wins a name collision with the user definition", {
       f.directory,
       definition({
         name: "dup",
-        source: {
-          kind: "dag",
-          plan: { version: 1, steps: [step("only", { prompt: "PROJECT_WINS" })] },
-        },
+        source: dagSource([step("only", { prompt: "PROJECT_WINS" })]),
       }),
     );
     const userRoot = path.join(f.agentDir, "definitions");
@@ -268,10 +277,7 @@ test("a project definition wins a name collision with the user definition", {
       JSON.stringify({
         ...definition({ name: "dup" }),
         scope: "user",
-        source: {
-          kind: "dag",
-          plan: { version: 1, steps: [step("only", { prompt: "USER_LOSES" })] },
-        },
+        source: dagSource([step("only", { prompt: "USER_LOSES" })]),
       }),
     );
     const h = host({
@@ -439,6 +445,123 @@ test("invalid launches reject before dispatch with no journal and no child", asy
   }
 });
 
+test("valid step allowlists cannot hide unavailable run-level tool names", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeSavedDefinition(
+      f.directory,
+      savedDefinition({
+        name: "layered-invalid-tools",
+        settings: { tools: { allow: ["write"] } },
+      }),
+    );
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model"],
+    });
+    const refused = await h.call({
+      version: 1,
+      action: "launch",
+      params: {
+        scope: "project",
+        source: { kind: "saved", name: "layered-invalid-tools", inputs: { target: "t" } },
+        settings: { tools: { allow: ["unavailable-tool"] } },
+      },
+    });
+
+    expect(refused.details).toMatchObject({
+      ok: false,
+      error: { code: "invalid_request", message: "Unavailable workflow tool: unavailable-tool" },
+    });
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("deep schema enums fail with a typed validation error", async () => {
+  const f = await fixture();
+  try {
+    let nested = "deep";
+    for (let i = 0; i < 140; i++) nested = { value: nested };
+    await writeSavedDefinition(
+      f.directory,
+      savedDefinition({
+        name: "deep-enum",
+        inputSchema: {
+          type: "object",
+          properties: { target: { type: "string" } },
+          required: ["target"],
+          additionalProperties: false,
+        },
+        source: dagSource([step("only", { outputSchema: { enum: [nested] } })]),
+      }),
+    );
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model"],
+    });
+    const refused = await h.call(launchSaved("deep-enum"));
+    expect(refused.details).toMatchObject({
+      ok: false,
+      error: {
+        code: "invalid_request",
+        message: "Workflow step 1 outputSchema exceeds the JSON nesting limit",
+      },
+    });
+    expect(f.requests()).toBe(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("profile tool filters are frozen in status and applied to child RPC", {
+  timeout: 15000,
+}, async () => {
+  const f = await fixture();
+  try {
+    await writeFile(
+      path.join(f.agentDir, "settings.json"),
+      JSON.stringify({ defaultTools: ["read", "grep"] }),
+    );
+    await writeSavedDefinition(
+      f.directory,
+      savedDefinition({
+        name: "profile-tools",
+        inputSchema: {
+          type: "object",
+          properties: { target: { type: "string" } },
+          required: ["target"],
+          additionalProperties: false,
+        },
+      }),
+    );
+    const h = host({
+      cwd: f.directory,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir },
+      args: ["--provider", "smoke", "--model", "smoke-model", "--exclude-tools", "read"],
+    });
+    const launched = await h.call(launchSaved("profile-tools"));
+    expect(launched.details).toMatchObject({ ok: true });
+    const status = await waitForStatus(h, launched.details.result.id);
+    expect(status.details.result.effectiveSettings.tools).toEqual({
+      allow: ["grep"],
+      deny: ["read"],
+    });
+    const request = JSON.parse(f.bodies[0]);
+    const toolNames = request.tools.map(({ function: tool }) => tool.name);
+    expect(toolNames).not.toContain("read");
+    expect(toolNames).not.toContain("write");
+    expect(toolNames).toContain("grep");
+  } finally {
+    await f.close();
+  }
+});
+
 test("status shows the effective cwd, profile, and deny-wins tools", {
   timeout: 15000,
 }, async () => {
@@ -449,17 +572,11 @@ test("status shows the effective cwd, profile, and deny-wins tools", {
       f.directory,
       definition({
         name: "settings",
-        source: {
-          kind: "dag",
-          plan: {
-            version: 1,
-            steps: [
-              step("only", {
-                settings: { cwd: "workspace", tools: { allow: ["read", "bash"], deny: ["bash"] } },
-              }),
-            ],
-          },
-        },
+        source: dagSource([
+          step("only", {
+            settings: { cwd: "workspace", tools: { allow: ["read", "bash"], deny: ["bash"] } },
+          }),
+        ]),
       }),
     );
     const h = host({
@@ -486,13 +603,7 @@ test("status shows the effective cwd, profile, and deny-wins tools", {
         f.directory,
         definition({
           name: "escape",
-          source: {
-            kind: "dag",
-            plan: {
-              version: 1,
-              steps: [step("only", { settings: { cwd: "escape-link" } })],
-            },
-          },
+          source: dagSource([step("only", { settings: { cwd: "escape-link" } })]),
         }),
       );
       const escaped = await h.call(launchSaved("escape"));
@@ -541,13 +652,7 @@ test("run settings resolve below step settings with deny-wins", {
       f.directory,
       definition({
         name: "layered",
-        source: {
-          kind: "dag",
-          plan: {
-            version: 1,
-            steps: [step("only", { settings: { tools: { allow: ["write"] } } })],
-          },
-        },
+        source: dagSource([step("only", { settings: { tools: { allow: ["write"] } } })]),
       }),
     );
     const layered = await h.call({

@@ -8,6 +8,7 @@ import { RpcClient } from "@earendil-works/pi-coding-agent";
 import { expect, test } from "vitest";
 import { runProbe } from "./rpc-probe.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sseDone, sseFrame } from "./sse.mjs";
 
 const packageDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const { default: extension } = await import(path.join(packageDir, "dist/index.mjs"));
@@ -47,11 +48,11 @@ async function fixture(responseStatus = 200) {
         { index: 0, delta: { role: "assistant", content: "BASELINE_OK" }, finish_reason: null },
       ],
     };
-    response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    response.write(sseFrame(chunk));
     response.write(
-      `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+      sseFrame({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
     );
-    response.end("data: [DONE]\n\n");
+    response.end(sseDone());
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const directory = await mkdtemp(path.join(tmpdir(), "pi-rpc-baseline-"));

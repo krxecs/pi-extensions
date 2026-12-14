@@ -8,6 +8,7 @@ import { createSubagentsExtension } from "../dist/index.mjs";
 import { removeDirectory } from "./cleanup.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sse } from "./sse.mjs";
 
 const PLAN_MARK = "PLAN_MARK";
 const PLAN_STEPS = [
@@ -31,13 +32,7 @@ async function fixture({ plannerDelayMs = 0, plannerContent = PLAN_CONTENT } = {
       const delay = isPlanner ? plannerDelayMs : 0;
       const content = isPlanner ? plannerContent : "BACKGROUND_OK";
       res.writeHead(200, { "content-type": "text/event-stream" });
-      setTimeout(
-        () =>
-          res.end(
-            `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "smoke-model", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
-          ),
-        delay,
-      );
+      setTimeout(() => res.end(sse(content)), delay);
     });
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -291,7 +286,10 @@ test("malformed planner output fails the launch before any dispatch", {
     const rejected = await h.call(oneOffLaunch(`${PLAN_MARK} summarize the repository`));
     expect(rejected.details).toMatchObject({
       ok: false,
-      error: { code: "planner_failed", details: { reason: "invalid_output" } },
+      error: {
+        code: "planner_failed",
+        details: { reason: "invalid_output", attemptState: "observed" },
+      },
     });
     expect(f.plannerRequests()).toBe(1);
     expect(f.codingRequests()).toBe(0);
@@ -313,7 +311,10 @@ test("a planner deadline expiry fails the launch before any dispatch", {
     const rejected = await h.call(oneOffLaunch(`${PLAN_MARK} summarize the repository`));
     expect(rejected.details).toMatchObject({
       ok: false,
-      error: { code: "planner_failed", details: { reason: "deadline_exceeded" } },
+      error: {
+        code: "planner_failed",
+        details: { reason: "deadline_exceeded", attemptState: "uncertain" },
+      },
     });
     expect(f.plannerRequests()).toBe(1);
     expect(f.codingRequests()).toBe(0);
@@ -330,6 +331,31 @@ test("a generated plan failing validation fails the launch before any dispatch",
     plannerContent: JSON.stringify({
       steps: [{ id: "only", prompt: "Reply BACKGROUND_OK", profile: "ghost", dependsOn: [] }],
     }),
+  });
+  try {
+    const h = host(profileFor(f.directory), { planner: true });
+    const rejected = await h.call(oneOffLaunch(`${PLAN_MARK} summarize the repository`));
+    expect(rejected.details).toMatchObject({
+      ok: false,
+      error: {
+        code: "planner_failed",
+        details: { reason: "invalid_plan", attemptState: "observed" },
+      },
+    });
+    expect(f.plannerRequests()).toBe(1);
+    expect(f.codingRequests()).toBe(0);
+    await expect(realpath(path.join(f.directory, ".pixt", "workflows"))).rejects.toThrow();
+  } finally {
+    await f.close();
+  }
+});
+
+test("a non-finite schema bound in planner JSON is rejected before dispatch", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture({
+    plannerContent:
+      '{"steps":[{"id":"only","prompt":"Reply BACKGROUND_OK","profile":"coding","dependsOn":[],"outputSchema":{"maximum":1e999}}]}',
   });
   try {
     const h = host(profileFor(f.directory), { planner: true });

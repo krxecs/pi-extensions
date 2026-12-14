@@ -2,6 +2,7 @@ import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isObjectLike } from "./object.js";
 
 /**
  * The closed set of failure codes. The list exists once: `RunErrorCode` is
@@ -27,6 +28,7 @@ export const RUN_ERROR_CODES = [
   "result_invalid",
   "result_unavailable",
   "planner_failed",
+  "consent_declined",
   "internal_error",
 ] as const;
 export type RunErrorCode = (typeof RUN_ERROR_CODES)[number];
@@ -101,8 +103,6 @@ const rpcEvents = new Set([
   "summarization_retry_finished",
   "extension_error",
 ]);
-const object = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
 
 export async function runChild(
   profile: Profile,
@@ -198,7 +198,7 @@ export async function runChild(
     }
   };
   const processRecord = (record: unknown) => {
-    if (!object(record) || typeof record.type !== "string") {
+    if (!isObjectLike(record) || typeof record.type !== "string") {
       fail("transport_lost", "Invalid RPC envelope");
       return;
     }
@@ -261,13 +261,13 @@ export async function runChild(
         return;
       }
       if (expected === "get_state") {
-        if (!object(record.data)) {
+        if (!isObjectLike(record.data)) {
           fail("transport_lost", "Invalid state response");
           return;
         }
         if (!aborting) issue("prompt", { message: prompt });
       } else {
-        if (!object(record.data) || typeof record.data.disposition !== "string") {
+        if (!isObjectLike(record.data) || typeof record.data.disposition !== "string") {
           fail("transport_lost", "Invalid prompt disposition");
           return;
         }
@@ -292,7 +292,7 @@ export async function runChild(
     }
     if (record.type === "message_update") {
       const delta = record.assistantMessageEvent;
-      if (object(delta) && delta.type === "text_delta" && typeof delta.delta === "string")
+      if (isObjectLike(delta) && delta.type === "text_delta" && typeof delta.delta === "string")
         progress("assistant_delta", { type: "message_update" }, delta.delta);
     } else if (Object.hasOwn(toolPhases, record.type)) {
       const type = record.type as keyof typeof toolPhases;
@@ -302,7 +302,7 @@ export async function runChild(
         typeof record.toolName === "string" ? record.toolName : undefined,
       );
     } else if (record.type === "message_end") {
-      if (!object(record.message) || typeof record.message.role !== "string") {
+      if (!isObjectLike(record.message) || typeof record.message.role !== "string") {
         fail("transport_lost", "Invalid message event");
         return;
       }
@@ -312,7 +312,8 @@ export async function runChild(
         text = Array.isArray(message.content)
           ? message.content
               .filter(
-                (part) => object(part) && part.type === "text" && typeof part.text === "string",
+                (part) =>
+                  isObjectLike(part) && part.type === "text" && typeof part.text === "string",
               )
               .map((part) => (part as { text: string }).text)
               .join("")

@@ -1,5 +1,6 @@
 import { type Static, type TSchema, Type } from "typebox";
 import { Value } from "typebox/value";
+import { isJsonNumber } from "./object.js";
 import {
   type ChildRecord,
   type Config,
@@ -85,7 +86,16 @@ export const workflowParams = Type.Union([
     object({ scope: workflowScope, source: launchSource, settings: Type.Optional(runSettings) }),
   ),
   workflowAction("status", object({ id })),
-  workflowAction("results", object({ id })),
+  workflowAction(
+    "results",
+    object({
+      id,
+      stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+      attemptId: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+      cursor: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
+    }),
+  ),
   workflowAction("stop", object({ id })),
   workflowAction("continue", object({ id })),
 ]);
@@ -246,7 +256,7 @@ export type ResultToolCall = { id: string; timeoutMs: number | null };
 
 // The reference-shaped branch maps agent_id/wait/timeout onto the same wait
 // the native id/timeoutMs branch uses; null means wait until settlement.
-export function validateToolResult(value: unknown): ResultToolCall {
+export function parseToolResult(value: unknown): ResultToolCall {
   const params = validateJsonPayload(resultToolParams, value);
   if (!("agent_id" in params)) return { id: params.id, timeoutMs: params.timeoutMs ?? 0 };
   if (!params.wait) return { id: params.agent_id, timeoutMs: 0 };
@@ -256,7 +266,7 @@ export function validateToolResult(value: unknown): ResultToolCall {
   };
 }
 
-export function validateToolSteer(value: unknown) {
+export function parseToolSteer(value: unknown) {
   const params = validateJsonPayload(steerToolParams, value);
   return "agent_id" in params ? { id: params.agent_id, message: params.message } : params;
 }
@@ -267,7 +277,7 @@ export function rejectOptions(value: Record<string, unknown>, options: readonly 
     throw new RunFailure("unsupported_capability", `Unsupported option: ${unsupported}`);
 }
 
-export function validateToolSpawn(value: unknown) {
+export function parseToolSpawn(value: unknown) {
   try {
     const params = validateJsonPayload(spawnToolParams, value);
     return "subagent_type" in params
@@ -313,22 +323,23 @@ export function correlationField(value: unknown, key: "requestId" | "method"): s
       : undefined;
   return safeId(field) ? field : undefined;
 }
-export function validateJSON(value: unknown) {
+export function validateJSON(value: unknown, maxDepth = 8) {
   let budget = JSON_BUDGET_BYTES;
   const visit = (item: unknown, depth: number): boolean => {
-    if (--budget < 0 || depth > 8) return false;
+    if (--budget < 0) return false;
     if (typeof item === "string") {
       budget -= Buffer.byteLength(item);
       return budget >= 0;
     }
-    if (typeof item === "number")
-      return Number.isFinite(item) && (!Number.isInteger(item) || Number.isSafeInteger(item));
+    if (typeof item === "number") return isJsonNumber(item);
     if (item === null || typeof item === "boolean") return true;
     if (!item || typeof item !== "object") return false;
     const array = Array.isArray(item);
     const proto = Object.getPrototypeOf(item);
     if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null)
       return false;
+    // Depth counts container levels with the root at level 1, as the workflow contract pins.
+    if (depth >= maxDepth) return false;
     const keys = Reflect.ownKeys(item);
     if (array && keys.length !== item.length + 1) return false;
     return keys.every((key, index) => {

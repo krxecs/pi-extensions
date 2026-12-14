@@ -7,9 +7,7 @@ import { createSubagentsExtension, JOURNAL_QUOTA_DEFAULT_BYTES } from "../dist/i
 import { removeDirectory } from "./cleanup.mjs";
 import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
-
-const sse = (content) =>
-  `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "smoke-model", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
+import { sse } from "./sse.mjs";
 
 async function fixture() {
   const directory = await mkdtemp(path.join(tmpdir(), "journal-quota-"));
@@ -48,6 +46,9 @@ function host(fixtureDirectory, config = {}) {
   createSubagentsExtension({
     profiles: { coding: profile },
     abortGraceMs: 300,
+    // Keep the launch-time result headroom reservation small so byte-exact quota
+    // fixtures measure the journal itself, not the default 1 MiB result limit.
+    resultLimitBytes: 1024,
     ...config,
   })({
     registerTool(tool) {

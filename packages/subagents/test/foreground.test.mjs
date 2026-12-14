@@ -9,6 +9,7 @@ import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { expectPiDifferential } from "./differential.mjs";
 import { writeSmokeProvider } from "./smoke-provider.mjs";
+import { sseDone, sseFrame } from "./sse.mjs";
 
 async function project(status = 200) {
   const directory = await mkdtemp(path.join(tmpdir(), "subagents-"));
@@ -40,25 +41,68 @@ async function project(status = 200) {
         { tools: { allow: ["bash"] } },
       ];
       response.write(
-        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", tool_calls: overrides.map((override, index) => ({ index, id: `invalid-${index}`, type: "function", function: { name: "subagent", arguments: JSON.stringify({ profile: "invalid", prompt: "Never run", ...override }) } })) }, finish_reason: null }] })}\n\n`,
+        sseFrame({
+          ...chunk,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: overrides.map((override, index) => ({
+                  index,
+                  id: `invalid-${index}`,
+                  type: "function",
+                  function: {
+                    name: "subagent",
+                    arguments: JSON.stringify({
+                      profile: "invalid",
+                      prompt: "Never run",
+                      ...override,
+                    }),
+                  },
+                })),
+              },
+              finish_reason: null,
+            },
+          ],
+        }),
       );
       response.write(
-        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+        sseFrame({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }),
       );
     } else if (status === "tool_error" && requests === 1) {
       response.write(
-        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "call-harmless", type: "function", function: { name: "bash", arguments: '{"command":"exit 7"}' } }] }, finish_reason: null }] })}\n\n`,
+        sseFrame({
+          ...chunk,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call-harmless",
+                    type: "function",
+                    function: { name: "bash", arguments: '{"command":"exit 7"}' },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        }),
       );
       response.write(
-        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\n`,
+        sseFrame({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }),
       );
     } else {
-      response.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      response.write(sseFrame(chunk));
       response.write(
-        `data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+        sseFrame({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
       );
     }
-    response.end("data: [DONE]\n\n");
+    response.end(sseDone());
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   await writeSmokeProvider(agentDir, server.address().port);

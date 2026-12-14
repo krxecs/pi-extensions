@@ -5,10 +5,21 @@ import path from "node:path";
 import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
 import { stepOverrideReasons } from "./contract.js";
-import { isObjectLike } from "./object.js";
+import { isObjectLike, validateJsonNumbersAndDepth } from "./object.js";
 import { MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 
 export const MAX_PLAN_STEPS = 8;
+/** Built-in Pi tool names a workflow step may allow or deny. */
+export const BUILTIN_TOOL_NAMES = [
+  "read",
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
+] as const;
 export const DEFINITION_MAX_BYTES = 512 * 1024;
 export const MAX_INPUT_BYTES = 64 * 1024;
 export const DEFINITION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
@@ -103,11 +114,26 @@ function stringList(value: unknown, what: string): string[] {
   return [...value];
 }
 
+const MAX_SCHEMA_DEPTH = 64;
+const MAX_SCHEMA_JSON_DEPTH = MAX_SCHEMA_DEPTH * 2 + 1;
+
 /**
  * Validates the supported JSON-schema subset structurally, recursing into properties and items. Any keyword or type
  * outside the subset is rejected so a definition can never smuggle in a keyword this release silently ignores.
  */
 export function validateSchemaSubset(schema: unknown, what: string): void {
+  validateSchemaNode(schema, what, 0);
+  const numberCheck = validateJsonNumbersAndDepth(schema, MAX_SCHEMA_JSON_DEPTH);
+  if (!numberCheck.ok)
+    throw invalid(
+      numberCheck.reason === "depth"
+        ? `${what} exceeds the JSON nesting limit`
+        : `${what} contains an invalid JSON number`,
+    );
+}
+
+function validateSchemaNode(schema: unknown, what: string, depth: number): void {
+  if (depth > MAX_SCHEMA_DEPTH) throw invalid(`${what} exceeds the schema nesting limit`);
   if (!isObjectLike(schema)) throw invalid(`${what} must be a JSON schema object`);
   for (const keyword of Object.keys(schema)) {
     if (!SUPPORTED_SCHEMA_KEYWORDS.has(keyword))
@@ -124,12 +150,12 @@ export function validateSchemaSubset(schema: unknown, what: string): void {
   if (schema.properties !== undefined) {
     if (!isObjectLike(schema.properties)) throw invalid(`${what} properties must be an object`);
     for (const [name, nested] of Object.entries(schema.properties))
-      validateSchemaSubset(nested, `${what} property "${name}"`);
+      validateSchemaNode(nested, `${what} property "${name}"`, depth + 1);
   }
   if (schema.required !== undefined) stringList(schema.required, `${what} required`);
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean")
     throw invalid(`${what} additionalProperties must be a boolean`);
-  if (schema.items !== undefined) validateSchemaSubset(schema.items, `${what} items`);
+  if (schema.items !== undefined) validateSchemaNode(schema.items, `${what} items`, depth + 1);
   if (schema.enum !== undefined && !Array.isArray(schema.enum))
     throw invalid(`${what} enum must be an array`);
   for (const keyword of ["minimum", "maximum"] as const) {
@@ -247,9 +273,13 @@ function validateStep(value: unknown, index: number): WorkflowStep {
  * Validates step structure, the dependency graph, result references, and profile availability. All failures happen
  * before any journal, lease, or child exists.
  */
-export function validatePlan(steps: unknown, profiles: Record<string, unknown>): PlanSteps {
-  if (!Array.isArray(steps) || steps.length < 1 || steps.length > MAX_PLAN_STEPS)
-    throw invalid(`Workflow plans must contain 1-${MAX_PLAN_STEPS} steps`);
+export function validatePlan(
+  steps: unknown,
+  profiles: Record<string, unknown>,
+  maxSteps: number = MAX_PLAN_STEPS,
+): PlanSteps {
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > maxSteps)
+    throw invalid(`Workflow plans must contain 1-${maxSteps} steps`);
   const validated = steps.map(validateStep);
   const ids = new Set<string>();
   for (const step of validated) {
@@ -332,6 +362,7 @@ export function validateDefinition(
   name: string,
   scope: WorkflowScope,
   profiles: Record<string, unknown>,
+  maxSteps: number = MAX_PLAN_STEPS,
 ): SavedDefinition {
   if (!isObjectLike(value)) throw invalid("Workflow definition must be a JSON object");
   if (value.version !== 1) throw invalid("Workflow definition version must be 1");
@@ -366,7 +397,7 @@ export function validateDefinition(
   if (!isObjectLike(plan)) throw invalid("Definition plan must be an object");
   rejectUnknownFields(plan, PLAN_KEYS, "Definition plan");
   if (plan.version !== 1) throw invalid("Definition plan version must be 1");
-  const steps = validatePlan(plan.steps, profiles);
+  const steps = validatePlan(plan.steps, profiles, maxSteps);
   return {
     version: 1,
     name,

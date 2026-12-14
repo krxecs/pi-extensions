@@ -10,6 +10,8 @@ export function savedDefinition({
   inputSchema = { type: "object", properties: {} },
   settings,
   instructions,
+  source,
+  steps,
 } = {}) {
   return {
     version: 1,
@@ -17,12 +19,13 @@ export function savedDefinition({
     scope,
     inputSchema,
     source:
-      instructions === undefined
+      source ??
+      (instructions === undefined
         ? {
             kind: "dag",
             plan: {
               version: 1,
-              steps: [
+              steps: steps ?? [
                 {
                   id: stepId,
                   prompt,
@@ -33,7 +36,7 @@ export function savedDefinition({
               ],
             },
           }
-        : { kind: "instructions", instructions },
+        : { kind: "instructions", instructions }),
   };
 }
 
