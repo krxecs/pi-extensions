@@ -40,5 +40,22 @@ jobs:
       - name: Build packages
         run: pnpm build
 
-      - name: Test packages
-        run: pnpm test
+      - name: Test todo package
+        run: pnpm --filter @pixt/todo test
+
+      - name: Run subagents release gate and generate release report
+        run: >-
+          node packages/subagents/scripts/release-gate.mjs
+          --check-doc
+          --out-md "${{ runner.temp }}/release-report.md"
+          --out-json "${{ runner.temp }}/release-report.json"
+
+      - name: Upload release verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-report
+          path: |
+            ${{ runner.temp }}/release-report.md
+            ${{ runner.temp }}/release-report.json
+          if-no-files-found: warn

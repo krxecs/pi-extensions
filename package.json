@@ -32,6 +32,7 @@
     "lint": "biome check .",
     "lint:ci": "biome ci",
     "format": "biome format --write .",
+    "release:gate": "pnpm lint:ci && pnpm typecheck && pnpm build && pnpm --filter @pixt/todo test && pnpm --filter @pixt/subagents run release:gate",
     "release": "pnpm build && pnpm publish -r --provenance --report-summary"
   },
   "devDependencies": {

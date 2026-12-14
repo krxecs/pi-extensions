@@ -1,0 +1,327 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Value } from "typebox/value";
+import { expect, test } from "vitest";
+import {
+  createSubagentsExtension,
+  JOURNAL_QUOTA_DEFAULT_BYTES,
+  VERIFIED_REFERENCE_CHANNELS,
+} from "../dist/index.mjs";
+import { CORE_EVIDENCE_SUITES, evaluateVitestResults } from "../scripts/release-gate.mjs";
+import {
+  MAX_RESULT_TIMEOUT_SECONDS,
+  methodParams,
+  parseToolResult,
+  parseToolSpawn,
+  parseToolSteer,
+  workflowCommandParams,
+  workflowParams,
+} from "../src/contract.ts";
+import {
+  BUILTIN_TOOL_NAMES,
+  DEFINITION_MAX_BYTES,
+  MAX_INPUT_BYTES,
+  MAX_PLAN_STEPS,
+  validateDefinition,
+  validateSchemaSubset,
+} from "../src/definitions.ts";
+import {
+  DEFAULT_DIRECT_RECORD_TTL_MS,
+  JSON_BUDGET_BYTES,
+  MAX_TEXT_LENGTH,
+  MAX_TIMEOUT_MS,
+} from "../src/service.ts";
+import { RUN_ERROR_CODES } from "../src/transport.ts";
+import { RESULT_LIMIT_DEFAULT_BYTES, STEP_DEADLINE_DEFAULT_MS } from "../src/workflow.ts";
+import { differentialFixture as reference } from "./differential.mjs";
+
+const fixtureDir = path.dirname(fileURLToPath(import.meta.url));
+const v1 = JSON.parse(readFileSync(path.join(fixtureDir, "fixtures", "v1-contract.json"), "utf8"));
+
+function createBusHost(config = {}) {
+  const hooks = new Map();
+  const tools = new Map();
+  const commands = new Map();
+  const listeners = new Map();
+  const emitted = [];
+  const events = {
+    on(name, handler) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      const callbacks = listeners.get(name);
+      callbacks.add(handler);
+      return () => callbacks.delete(handler);
+    },
+    emit(name, value) {
+      emitted.push({ name, value });
+      return Promise.all([...(listeners.get(name) ?? [])].map((handler) => handler(value)));
+    },
+  };
+  const ctx = {
+    cwd: process.cwd(),
+    isProjectTrusted: () => true,
+    sessionManager: {
+      getSessionId: () => "fixture-session-1",
+      getEntries: () => [],
+      appendCustomEntry: () => "1",
+    },
+  };
+  createSubagentsExtension({
+    profiles: { coding: { cwd: process.cwd() } },
+    ...config,
+  })({
+    on: (name, handler) => hooks.set(name, handler),
+    registerTool: (tool) => tools.set(tool.name, tool),
+    registerCommand: (name, command) => commands.set(name, command),
+    events,
+  });
+  return {
+    ctx,
+    tools,
+    commands,
+    emitted,
+    start: () => hooks.get("session_start")?.({}, ctx),
+    shutdown: () => hooks.get("session_shutdown")?.({}, ctx),
+    request: (payload) => events.emit("multiagent:v1:request", payload),
+    replies: () =>
+      emitted.filter(({ name }) => name === "multiagent:v1:reply").map(({ value }) => value),
+  };
+}
+
+test("machine-readable v1 snapshot matches runtime constants, error codes, and reference parity", () => {
+  expect(v1.errorCodes).toEqual([...RUN_ERROR_CODES]);
+  expect(v1.builtinTools.available).toEqual([...BUILTIN_TOOL_NAMES]);
+  expect(v1.numericDefaults.maxSteps.default).toBe(MAX_PLAN_STEPS);
+  expect(v1.numericDefaults.stepDeadlineMs.default).toBe(STEP_DEADLINE_DEFAULT_MS);
+  expect(v1.numericDefaults.timeoutMs.max).toBe(MAX_TIMEOUT_MS);
+  expect(v1.numericDefaults.resultLimitBytes.default).toBe(RESULT_LIMIT_DEFAULT_BYTES);
+  expect(v1.numericDefaults.journalQuotaBytes.default).toBe(JOURNAL_QUOTA_DEFAULT_BYTES);
+  expect(v1.numericDefaults.directRecordTtlMs.default).toBe(DEFAULT_DIRECT_RECORD_TTL_MS);
+
+  // Verify all 12 numericDefaults entries against host config validation bounds.
+  const profiles = { coding: { cwd: process.cwd() } };
+  for (const [key, spec] of Object.entries(v1.numericDefaults)) {
+    const companion = key === "maxSteps" ? { parallelSteps: 1 } : {};
+    const max = spec.max === "maxSteps" ? v1.numericDefaults.maxSteps.default : spec.max;
+    expect(() =>
+      createSubagentsExtension({ profiles, ...companion, [key]: spec.default }),
+    ).not.toThrow();
+    expect(() =>
+      createSubagentsExtension({ profiles, ...companion, [key]: spec.min }),
+    ).not.toThrow();
+    expect(() =>
+      createSubagentsExtension({ profiles, ...companion, [key]: spec.min - 1 }),
+    ).toThrow();
+    if (max !== null) {
+      expect(() => createSubagentsExtension({ profiles, ...companion, [key]: max })).not.toThrow();
+      expect(() => createSubagentsExtension({ profiles, ...companion, [key]: max + 1 })).toThrow();
+    }
+  }
+
+  expect(v1.fixedLimits.maxTextLength).toBe(MAX_TEXT_LENGTH);
+  expect(v1.fixedLimits.jsonBudgetBytes).toBe(JSON_BUDGET_BYTES);
+  expect(v1.fixedLimits.definitionMaxBytes).toBe(DEFINITION_MAX_BYTES);
+  expect(v1.fixedLimits.maxInputBytes).toBe(MAX_INPUT_BYTES);
+  expect(v1.fixedLimits.referenceWaitMaxSeconds).toBe(MAX_RESULT_TIMEOUT_SECONDS);
+  expect(v1.fixedLimits.waitMaxIds).toBe(methodParams.wait.properties.ids.maxItems);
+  expect(v1.fixedLimits.waitMaxMs).toBe(methodParams.wait.properties.timeoutMs.maximum);
+  expect(v1.fixedLimits.resultsMaxLimit).toBe(
+    workflowParams.anyOf[2].properties.params.properties.limit.maximum,
+  );
+  expect(v1.fixedLimits.descriptionMaxLength).toBe(
+    methodParams.spawn.properties.description.maxLength,
+  );
+  expect(v1.fixedLimits.idMaxLength).toBe(methodParams.getRecord.properties.id.maxLength);
+  expect(v1.referenceParity.verifiedChannels).toEqual([...VERIFIED_REFERENCE_CHANNELS]);
+  expect(v1.referenceParity.absentChannels).toEqual(
+    reference.notEmitted.map((entry) => entry.channel),
+  );
+  expect(Object.keys(methodParams)).toEqual(v1.parentEventBus.methods);
+});
+
+test("supported JSON-schema subset fixture accepts every documented construct and rejects unsupported ones", () => {
+  for (const type of v1.jsonSchemaSubset.types) {
+    expect(() => validateSchemaSubset({ type }, `type ${type}`)).not.toThrow();
+  }
+  for (const keyword of v1.jsonSchemaSubset.keywords) {
+    const sample = {
+      type: { type: "string" },
+      properties: { type: "object", properties: { a: { type: "string" } } },
+      required: { type: "object", required: ["a"] },
+      additionalProperties: { type: "object", additionalProperties: false },
+      items: { type: "array", items: { type: "string" } },
+      enum: { type: "string", enum: ["a", "b"] },
+      minimum: { type: "number", minimum: 0 },
+      maximum: { type: "number", maximum: 10 },
+      minLength: { type: "string", minLength: 1 },
+      maxLength: { type: "string", maxLength: 10 },
+      minItems: { type: "array", minItems: 0 },
+      maxItems: { type: "array", maxItems: 5 },
+    }[keyword];
+    expect(() => validateSchemaSubset(sample, `keyword ${keyword}`)).not.toThrow();
+  }
+  for (const entry of v1.jsonSchemaSubset.positive) {
+    expect(() => validateSchemaSubset(entry.schema, entry.name)).not.toThrow();
+  }
+  for (const entry of v1.jsonSchemaSubset.negative) {
+    let thrown;
+    try {
+      validateSchemaSubset(entry.schema, entry.name);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown, entry.name).toBeDefined();
+    expect(thrown.code, entry.name).toBe(entry.code);
+  }
+});
+
+test("direct tool positive and negative v1 fixtures match live tool validation", async () => {
+  const h = createBusHost();
+  await h.start();
+  try {
+    for (const [toolName, cases] of Object.entries(v1.directTools)) {
+      const tool = h.tools.get(toolName);
+      expect(tool, toolName).toBeDefined();
+      for (const valid of cases.positive) {
+        expect(Value.Check(tool.parameters, valid), `${toolName} positive`).toBe(true);
+        if (toolName === "subagent") {
+          expect(parseToolSpawn(valid).profile).toBe("coding");
+        } else if (toolName === "get_subagent_result") {
+          expect(parseToolResult(valid).id).toBe("run-1");
+          const res = await tool.execute("call", valid, undefined, undefined, h.ctx);
+          expect(res.details.error.code).toBe("unknown_run");
+        } else if (toolName === "steer_subagent") {
+          expect(parseToolSteer(valid).id).toBe("run-1");
+          const res = await tool.execute("call", valid, undefined, undefined, h.ctx);
+          expect(res.details.error.code).toBe("unknown_run");
+        } else {
+          const res = await tool.execute("call", valid, undefined, undefined, h.ctx);
+          expect(res.details.error.code).toBe("unknown_run");
+        }
+      }
+      for (const invalidCase of cases.negative) {
+        const res = await tool.execute("call", invalidCase.input, undefined, undefined, h.ctx);
+        expect(res.isError, `${toolName} negative ${JSON.stringify(invalidCase.input)}`).toBe(true);
+        expect(res.details.error.code).toBe(invalidCase.code);
+      }
+    }
+  } finally {
+    await h.shutdown();
+  }
+});
+
+test("parent event bus positive and negative v1 fixtures produce exact replies", async () => {
+  const h = createBusHost();
+  await h.start();
+  try {
+    for (const positive of v1.parentEventBus.positive) {
+      await h.request(positive.request);
+      expect(h.replies().at(-1)).toEqual({
+        version: 1,
+        requestId: positive.request.requestId,
+        method: positive.request.method,
+        ok: true,
+        result: positive.replyResult,
+      });
+    }
+    for (const negative of v1.parentEventBus.negative) {
+      await h.request(negative.request);
+      expect(h.replies().at(-1)).toEqual({
+        version: 1,
+        requestId: negative.request.requestId,
+        method: negative.echoMethod,
+        ok: false,
+        error: { code: negative.code, message: expect.any(String) },
+      });
+    }
+  } finally {
+    await h.shutdown();
+  }
+});
+
+test("workflow tool/command positive and negative v1 fixtures enforce schema and recovery separation", async () => {
+  const h = createBusHost();
+  await h.start();
+  try {
+    const workflowTool = h.tools.get("workflow");
+    expect(workflowTool).toBeDefined();
+    expect(h.commands.get("workflow")).toBeDefined();
+    expect(h.commands.get("ultracode")).toBeDefined();
+
+    for (const envelope of v1.workflowSurface.positiveToolEnvelopes) {
+      expect(Value.Check(workflowParams, envelope), envelope.action).toBe(true);
+      expect(Value.Check(workflowCommandParams, envelope), envelope.action).toBe(true);
+      const res = await workflowTool.execute("call", envelope, undefined, undefined, h.ctx);
+      if (envelope.action === "launch") {
+        if (envelope.params.source.kind === "oneOff") {
+          expect(res.details.error.code).toBe("unsupported_capability");
+        } else {
+          expect(res.details.error.message).toBe("Unknown workflow definition");
+        }
+      } else {
+        expect(res.details.error.code).toBe("unknown_run");
+      }
+    }
+    for (const envelope of v1.workflowSurface.positiveCommandOnlyEnvelopes) {
+      expect(Value.Check(workflowParams, envelope), "tool blocks recover").toBe(false);
+      expect(Value.Check(workflowCommandParams, envelope), "command allows recover").toBe(true);
+    }
+    for (const negative of v1.workflowSurface.negativeToolEnvelopes) {
+      expect(Value.Check(workflowParams, negative.envelope), negative.name).toBe(false);
+      const res = await workflowTool.execute(
+        "call",
+        negative.envelope,
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      expect(res.isError, negative.name).toBe(true);
+      expect(res.details.error.code, negative.name).toBe(negative.code);
+    }
+    for (const badDef of v1.workflowSurface.negativeDefinitions) {
+      let thrown;
+      try {
+        validateDefinition(
+          badDef.definition,
+          badDef.definition.name,
+          badDef.definition.scope,
+          { coding: { cwd: process.cwd() } },
+          MAX_PLAN_STEPS,
+        );
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown, badDef.name).toBeDefined();
+      expect(thrown.code, badDef.name).toBe(badDef.code);
+    }
+  } finally {
+    await h.shutdown();
+  }
+});
+
+test("release gate blocks on any skipped, failed, or missing core proof", () => {
+  const packageRoot = path.resolve(fixtureDir, "..");
+  const allPassing = {
+    success: true,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    testResults: CORE_EVIDENCE_SUITES.map(([file]) => ({
+      name: path.join(packageRoot, file),
+      status: "passed",
+      assertionResults: [{ fullName: `${file} proof`, status: "passed" }],
+    })),
+  };
+  expect(evaluateVitestResults(allPassing, 0, packageRoot).releaseAllowed).toBe(true);
+
+  const withSkipped = structuredClone(allPassing);
+  withSkipped.testResults[0].assertionResults.push({ fullName: "skipped core", status: "skipped" });
+  const skippedEval = evaluateVitestResults(withSkipped, 0, packageRoot);
+  expect(skippedEval.releaseAllowed).toBe(false);
+  expect(skippedEval.totals.skippedTests).toBe(1);
+
+  const withMissing = structuredClone(allPassing);
+  withMissing.testResults.pop();
+  const missingEval = evaluateVitestResults(withMissing, 0, packageRoot);
+  expect(missingEval.releaseAllowed).toBe(false);
+  expect(missingEval.skippedOrFailed.some((entry) => entry.status === "missing")).toBe(true);
+});
