@@ -24,3 +24,5 @@ Terms used across issues, tests, and docs for `@pixt/subagents`. Conventions liv
 | Run settings | Optional launch-time `cwd`/`tools` overrides, resolved between profile defaults and step settings. |
 | Effective settings | The resolved profile, workspace, deadlines, and tool policy of a run, shown in status; frozen at launch, and never an OS sandbox. |
 | Deny-wins | Tool-policy resolution where a denied tool is removed from the effective allowlist even when another layer allows it; denies union across layers. |
+| Session mode | Session-local `/ultracode on` routing state. Starts off in every new Pi session, never persisted; only top-level interactive prompts are classified while it is on. |
+| Consent checkpoint | The launch step between resolution and journal/dispatch where a session-triggered plan and its limits are presented for explicit approval; declining is a typed `consent_declined` pre-dispatch failure. |

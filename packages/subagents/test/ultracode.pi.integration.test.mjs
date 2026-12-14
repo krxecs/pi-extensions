@@ -1,6 +1,5 @@
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,9 +10,7 @@ import {
   toolCall,
 } from "pi-coding-agent-test";
 import { expect, test } from "vitest";
-import { removeDirectory } from "./cleanup.mjs";
-import { writeSmokeProvider } from "./smoke-provider.mjs";
-import { sse } from "./sse.mjs";
+import { createProviderFixture } from "./provider-fixture.mjs";
 
 const PLAN_MARK = "ULTRACODE_PI_TEST_PLAN";
 const PLAN_STEPS = [
@@ -36,52 +33,22 @@ const codemodeExtensionPath = path.join(
 );
 
 async function createPiFixture({ plannerContent = PLAN_CONTENT, destroyCoding = false } = {}) {
-  const directory = await mkdtemp(path.join(tmpdir(), "ultracode-pi-"));
-  const agentDir = path.join(directory, "agent");
-  await mkdir(agentDir);
-  const plannerBodies = [];
-  const codingBodies = [];
-  const server = createServer((request, response) => {
-    let body = "";
-    request.on("data", (chunk) => (body += chunk));
-    request.on("end", () => {
-      if (body.includes(PLAN_MARK)) {
-        plannerBodies.push(body);
-        response.writeHead(200, { "content-type": "text/event-stream" });
-        response.end(sse(plannerContent));
-        return;
-      }
-
-      codingBodies.push(body);
-      if (destroyCoding) {
-        response.destroy();
-        return;
-      }
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      response.end(sse("BACKGROUND_OK"));
-    });
+  const fixture = await createProviderFixture({
+    prefix: "ultracode-pi-",
+    isPlannerBody: (body) =>
+      body.includes(PLAN_MARK) || body.includes("Convert the workflow instructions into a plan"),
+    plannerContent: () => plannerContent,
+    destroyCoding,
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  await writeSmokeProvider(agentDir, server.address().port);
   await writeFile(
-    path.join(agentDir, "settings.json"),
+    path.join(fixture.agentDir, "settings.json"),
     JSON.stringify({
       defaultProvider: "smoke",
       defaultModel: "smoke-model",
       defaultTools: ["read", "bash", "edit", "write", "grep", "find", "ls", "codemode"],
     }),
   );
-
-  return {
-    directory,
-    agentDir,
-    plannerBodies,
-    codingBodies,
-    close: async () => {
-      await new Promise((resolve) => server.close(resolve));
-      await removeDirectory(directory);
-    },
-  };
+  return fixture;
 }
 
 const runPi = (
@@ -119,15 +86,15 @@ const workflowJournal = async (directory) => {
   return JSON.parse(await readFile(path.join(workflowDirectory(directory), file), "utf8"));
 };
 
-test("Pi routes reserved /ultracode on, off, and skip forms through its TUI parser", {
+test("Pi routes /ultracode on and off through its TUI parser without dispatching", {
   timeout: 30_000,
 }, async () => {
-  for (const reserved of ["on", "off", "skip summarize the repository"]) {
+  for (const mode of ["on", "off"]) {
     const fixture = await createPiFixture();
     try {
       const run = await runPi(
         fixture.directory,
-        `/ultracode ${reserved}`,
+        `/ultracode ${mode}`,
         {
           PI_CODING_AGENT_DIR: fixture.agentDir,
           PI_TEST_CONTINUE_AFTER_NOTIFY: "1",
@@ -149,9 +116,9 @@ test("Pi routes reserved /ultracode on, off, and skip forms through its TUI pars
       );
 
       expectNoNormalPiReplay(run);
-      expect(run.terminalOutput).toContain("unsupported_capability");
-      expect(run.terminalOutput).toContain("Session routing is not available");
-      expect(run.terminalOutput).toContain("No workflow steps started");
+      expect(run.terminalOutput).toContain(`Ultracode session mode is ${mode}`);
+      expect(fixture.plannerBodies).toHaveLength(0);
+      expect(fixture.codingBodies).toHaveLength(0);
       expect(getToolExecution(run, "codemode-after-ultracode")).toMatchObject({
         isError: false,
       });
@@ -159,6 +126,33 @@ test("Pi routes reserved /ultracode on, off, and skip forms through its TUI pars
     } finally {
       await fixture.close();
     }
+  }
+});
+
+test("Pi /ultracode skip sends exactly one request through normal Pi and never plans", {
+  timeout: 30_000,
+}, async () => {
+  const fixture = await createPiFixture();
+  try {
+    const run = await runPi(
+      fixture.directory,
+      "/ultracode skip summarize the repository",
+      {
+        PI_CODING_AGENT_DIR: fixture.agentDir,
+      },
+      false,
+    );
+    expect(run.providerRequests).toHaveLength(1);
+    expect(
+      run.providerRequests[0].messages
+        .filter(({ role }) => role === "user")
+        .map(({ content }) => content),
+    ).toEqual([[text("summarize the repository")]]);
+    expect(run.terminalOutput).toContain("Pi command-routing test settled.");
+    expect(fixture.plannerBodies).toHaveLength(0);
+    expect(fixture.codingBodies).toHaveLength(0);
+  } finally {
+    await fixture.close();
   }
 });
 
@@ -290,6 +284,160 @@ test("Pi TUI reports an uncertain post-dispatch failure without replay", {
       observation: { kind: "uncertain", error: { code: "transport_lost" } },
     });
   } finally {
+    await fixture.close();
+  }
+});
+
+// node-pty is a direct devDependency: the raw-TUI proofs below are required
+// acceptance evidence for #29, never optional skips.
+const waitForCodingRequests = async (fixture, sleep, start) => {
+  while (fixture.codingBodies.length < 2 && Date.now() - start < 30_000) {
+    await sleep(250);
+  }
+};
+
+const nodePty = createRequire(import.meta.url)("node-pty");
+
+/** Spawn a real Pi TUI against the fixture provider; returns keystroke helpers. */
+async function spawnPiTui(fixture) {
+  const sessionsDir = path.join(fixture.directory, "sessions");
+  await mkdir(sessionsDir, { recursive: true });
+  await writeFile(
+    path.join(fixture.agentDir, "settings.json"),
+    JSON.stringify({
+      defaultProvider: "smoke",
+      defaultModel: "smoke-model",
+      defaultTools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+    }),
+  );
+  const { PI_TEST_CONTINUE_AFTER_NOTIFY: _ignored, ...spawnEnv } = process.env;
+  const proc = nodePty.spawn(
+    path.join(packageDirectory, "node_modules/.bin/pi"),
+    [
+      "--no-extensions",
+      "--extension",
+      extensionPath,
+      "--no-context-files",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-themes",
+      "--session-dir",
+      sessionsDir,
+      "--approve",
+    ],
+    {
+      name: "xterm-256color",
+      cols: 120,
+      rows: 40,
+      cwd: fixture.directory,
+      env: { ...spawnEnv, PI_CODING_AGENT_DIR: fixture.agentDir, TERM: "xterm-256color" },
+    },
+  );
+  let output = "";
+  proc.onData((data) => {
+    output += data;
+  });
+  const esc = String.fromCharCode(27);
+  const bel = String.fromCharCode(7);
+  const csiPattern = new RegExp(`${esc}\\[[0-9;?]*[A-Za-z]`, "g");
+  const oscPattern = new RegExp(`${esc}\\][^${bel}]*${bel}`, "g");
+  const visible = () => output.replace(csiPattern, "").replace(oscPattern, "");
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitForCount = async (needle, count, ms = 30_000) => {
+    const start = Date.now();
+    while (Date.now() - start < ms) {
+      if (visible().split(needle).length - 1 >= count) return;
+      await sleep(250);
+    }
+    throw new Error(`timed out waiting for ${count}x ${JSON.stringify(needle)}`);
+  };
+  return { proc, sleep, waitForCount };
+}
+
+test("Pi TUI session routing: ambiguity asks first, consent precedes dispatch, and /new resets the mode", {
+  timeout: 120_000,
+}, async () => {
+  const fixture = await createPiFixture();
+  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const substantive =
+    "implement a plugin system for the editor, and then add a workflow integration";
+  try {
+    await sleep(4_000);
+    proc.write("/ultracode on\r");
+    await waitForCount("session mode is on", 1);
+    // Ambiguity asks before either route starts: dismissing starts nothing.
+    proc.write("look into the loading behavior and sort it out\r");
+    await waitForCount("run this request as a workflow or in normal Pi?", 1);
+    proc.write("\x1b");
+    await sleep(1_500);
+    expect(fixture.plannerBodies).toHaveLength(0);
+    expect(fixture.codingBodies).toHaveLength(0);
+    // A substantive request is planned, then held at the consent dialog with
+    // zero coding requests while it is open.
+    proc.write(`${substantive}\r`);
+    await waitForCount("Run this workflow?", 1);
+    await sleep(500);
+    expect(fixture.plannerBodies).toHaveLength(1);
+    expect(fixture.codingBodies).toHaveLength(0);
+    // Esc declines: typed consent_declined, decline offers normal Pi or cancel;
+    // cancelling sends nothing anywhere.
+    proc.write("\x1b");
+    await waitForCount("Send this request through normal Pi instead?", 1);
+    proc.write("\x1b[B\r");
+    await sleep(1_500);
+    expect(fixture.codingBodies).toHaveLength(0);
+    // Approving dispatches exactly once and settles completed.
+    proc.write(`${substantive}\r`);
+    await waitForCount("Run this workflow?", 2);
+    proc.write("\x1b[B\r");
+    await waitForCount('"completed"', 1);
+    expect(fixture.codingBodies).toHaveLength(1);
+    // A new Pi session starts with routing off: the same prompt goes straight
+    // to normal Pi without a planner call.
+    proc.write("/new\r");
+    await sleep(2_000);
+    proc.write(`${substantive}\r`);
+    await waitForCodingRequests(fixture, sleep, Date.now());
+    expect(fixture.plannerBodies).toHaveLength(2);
+    expect(fixture.codingBodies).toHaveLength(2);
+    expect(fixture.codingBodies[1]).toContain(substantive);
+  } finally {
+    try {
+      proc.kill();
+    } catch {
+      // The process may already have exited; fixture teardown owns the rest.
+    }
+    await fixture.close();
+  }
+});
+
+test("Pi TUI session routing: a post-dispatch failure offers normal Pi as a separate choice", {
+  timeout: 120_000,
+}, async () => {
+  const fixture = await createPiFixture({ destroyCoding: true });
+  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const substantive =
+    "implement a plugin system for the editor, and then add a workflow integration";
+  try {
+    await sleep(4_000);
+    proc.write("/ultracode on\r");
+    await waitForCount("session mode is on", 1);
+    proc.write(`${substantive}\r`);
+    await waitForCount("Run this workflow?", 1);
+    proc.write("\x1b[B\r"); // down to Approve, enter
+    await waitForCount('"code":"transport_lost"', 1);
+    await waitForCount("through normal Pi instead?", 1);
+    expect(fixture.codingBodies).toHaveLength(1);
+    proc.write("\r"); // first option: Use normal Pi
+    await waitForCodingRequests(fixture, sleep, Date.now());
+    expect(fixture.codingBodies).toHaveLength(2);
+    expect(fixture.codingBodies[1]).toContain(substantive);
+  } finally {
+    try {
+      proc.kill();
+    } catch {
+      // The process may already have exited; fixture teardown owns the rest.
+    }
     await fixture.close();
   }
 });

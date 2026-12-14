@@ -1,20 +1,28 @@
-import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { readFile, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
 import { plannerArgsWithNoTools } from "../src/planner.ts";
 import { WorkflowService } from "../src/workflow.ts";
-import { removeDirectory } from "./cleanup.mjs";
-import { writeSmokeProvider } from "./smoke-provider.mjs";
-import { sse } from "./sse.mjs";
+import { createProviderFixture } from "./provider-fixture.mjs";
 
 const PLAN_MARK = "ULTRACODE_TEST_PLAN";
 const PLAN_STEPS = [
   { id: "only", prompt: "Reply BACKGROUND_OK", profile: "coding", dependsOn: [] },
 ];
 const PLAN_CONTENT = JSON.stringify({ steps: PLAN_STEPS });
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Poll `fn` until it returns a value other than undefined; throw on timeout. */
+async function until(fn, { attempts = 400, interval = 25 } = {}) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const value = await fn();
+    if (value !== undefined) return value;
+    await sleep(interval);
+  }
+  throw new Error("condition never met");
+}
 
 /**
  * Fixture provider: planner children are told apart by the plan marker carried in the
@@ -27,55 +35,19 @@ async function fixture({
   plannerDelayMs = 0,
   destroyCoding = false,
 } = {}) {
-  const directory = await mkdtemp(path.join(tmpdir(), "ultracode-"));
-  const agentDir = path.join(directory, "agent");
-  await mkdir(agentDir);
-  const plannerBodies = [];
-  const codingBodies = [];
-  const server = createServer((req, res) => {
-    let body = "";
-    req.on("data", (chunk) => (body += chunk));
-    req.on("end", () => {
-      if (
-        body.includes(PLAN_MARK) ||
-        body.includes("on Linux, check the build") ||
-        body.includes("skipper audits the changelog") ||
-        body.includes("Instructions:\\nskip")
-      ) {
-        plannerBodies.push(body);
-        setTimeout(() => res.end(sse(plannerContent)), plannerDelayMs);
-        return;
-      }
-      codingBodies.push(body);
-      setTimeout(() => {
-        if (destroyCoding) {
-          res.destroy();
-          return;
-        }
-        if (res.destroyed || res.writableEnded) return;
-        try {
-          res.writeHead(200, { "content-type": "text/event-stream" });
-          res.end(sse(codingContent));
-        } catch {
-          // The child may already be aborted; the connection teardown owns the rest.
-        }
-      }, codingDelayMs);
-    });
+  return createProviderFixture({
+    prefix: "ultracode-",
+    isPlannerBody: (body) =>
+      body.includes(PLAN_MARK) ||
+      body.includes("on Linux, check the build") ||
+      body.includes("skipper audits the changelog") ||
+      body.includes("Instructions:\\nskip"),
+    plannerContent: () => plannerContent,
+    codingContent: () => codingContent,
+    destroyCoding,
+    codingDelayMs,
+    plannerDelayMs,
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  await writeSmokeProvider(agentDir, server.address().port);
-  return {
-    directory,
-    agentDir,
-    plannerBodies,
-    codingBodies,
-    plannerRequests: () => plannerBodies.length,
-    codingRequests: () => codingBodies.length,
-    close: async () => {
-      await new Promise((resolve) => server.close(resolve));
-      await removeDirectory(directory);
-    },
-  };
 }
 
 const profileFor = (fixtureDirectory) => ({
@@ -108,6 +80,7 @@ function host(
   const commands = new Map();
   const handlers = new Map();
   const notifications = [];
+  const userMessages = [];
   createSubagentsExtension({
     profiles,
     ...(planner ? { plannerProfile: "planner" } : {}),
@@ -132,14 +105,20 @@ function host(
       on() {},
       emit() {},
     },
+    sendUserMessage(content) {
+      userMessages.push(content);
+    },
   });
   const context = () => ({
     cwd: profiles.coding.cwd,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
     isProjectTrusted: () => trusted,
     sessionManager: { getSessionId: () => "parent-1" },
   });
   return {
     notifications,
+    userMessages,
     async sessionStart() {
       await handlers.get("session_start")({}, context());
     },
@@ -155,17 +134,6 @@ function host(
       return tools.get("workflow").execute("call", input, undefined, undefined, context());
     },
   };
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function until(fn, { attempts = 400, interval = 25 } = {}) {
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    const value = await fn();
-    if (value !== undefined) return value;
-    await sleep(interval);
-  }
-  throw new Error("condition never met");
 }
 
 const journalPath = async (directory, id) =>
@@ -307,25 +275,19 @@ test("/ultracode reports usage for empty input", { timeout: 20_000 }, async () =
   }
 });
 
-test("/ultracode refuses the reserved session-routing forms without dispatching", {
+test("/ultracode session-routing forms toggle mode and skip without dispatching workflow steps", {
   timeout: 20_000,
 }, async () => {
   const f = await fixture();
   try {
     const h = host(f.directory);
     await h.sessionStart();
-    for (const text of ["on", "off", "skip do it"]) {
-      await h.command("ultracode", text);
-      const notification = h.notifications.at(-1);
-      expect(envelope(notification)).toMatchObject({
-        version: 1,
-        action: "launch",
-        ok: false,
-        error: { code: "unsupported_capability" },
-      });
-      expect(notification.severity).toBe("error");
-      expect(notification.message).toContain("Normal Pi remains an explicit separate choice");
-    }
+    await h.command("ultracode", "on");
+    expect(h.notifications.at(-1).message).toContain("session mode is on");
+    await h.command("ultracode", "off");
+    expect(h.notifications.at(-1).message).toContain("session mode is off");
+    await h.command("ultracode", "skip do it");
+    expect(h.userMessages).toEqual(["do it"]);
     expect(f.plannerRequests()).toBe(0);
     expect(f.codingRequests()).toBe(0);
     await expect(realpath(path.join(f.directory, ".pixt", "workflows"))).rejects.toThrow();

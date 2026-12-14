@@ -28,8 +28,10 @@ import {
   RunService,
 } from "./service.js";
 import {
+  type ConsentPrompt,
   JOURNAL_QUOTA_DEFAULT_BYTES,
   type PlanningAccess,
+  type PreparedLaunch,
   RESULT_LIMIT_DEFAULT_BYTES,
   STEP_DEADLINE_DEFAULT_MS,
   type WorkflowReply,
@@ -69,20 +71,137 @@ const toolResult = (operation: () => Promise<unknown> | unknown) =>
     );
 
 /**
- * The /ultracode parser. `on`, `off`, and `skip <request>` are session-routing forms
- * reserved for the routing issue: they are refused here rather than launched as request
- * text. Everything else is the request, trimmed and preserved verbatim; a bare `skip`
- * carries no request text after it, so it is not the reserved `skip <request>` form
- * and launches as the request "skip".
+ * The /ultracode parser. `on` and `off` alone toggle session routing; `skip <request>`
+ * sends one request through normal Pi without changing the mode. Everything else is a
+ * one-off launch request, trimmed and preserved verbatim; a bare `skip` carries no
+ * request text after it, so it is not the reserved `skip <request>` form and launches
+ * as the request "skip".
  */
 const parseUltracode = (args: string) => {
   const trimmed = args.trim();
   if (!trimmed) return { kind: "empty" as const };
-  const [first, ...rest] = trimmed.split(/\s+/);
-  if (first === "skip" && rest.length > 0) return { kind: "reserved" as const };
-  if ((first === "on" || first === "off") && rest.length === 0)
-    return { kind: "reserved" as const };
+  const firstEnd = trimmed.search(/\s/);
+  const first = firstEnd === -1 ? trimmed : trimmed.slice(0, firstEnd);
+  // The skipped request keeps its internal whitespace and newlines verbatim.
+  if (first === "skip" && firstEnd !== -1)
+    return { kind: "skip" as const, request: trimmed.slice(firstEnd).trim() };
+  if (first === "on" && firstEnd === -1) return { kind: "on" as const };
+  if (first === "off" && firstEnd === -1) return { kind: "off" as const };
   return { kind: "request" as const, request: trimmed };
+};
+
+/**
+ * Deterministic session-routing classification. Explicit multi-step or broad-scope
+ * work is a workflow candidate; questions and single small edits stay in normal Pi;
+ * everything else is ambiguous and asks the user before either route starts. This is
+ * a heuristic boundary, not a semantic guarantee: the consent checkpoint still stands
+ * between any workflow classification and dispatch.
+ */
+const classifySessionRequest = (text: string): "normal" | "workflow" | "ambiguous" => {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.startsWith("/")) return "normal";
+  const lower = trimmed.toLowerCase();
+  // Quoted spans are literal text being discussed, not instructions: strip
+  // double-quoted spans and space-delimited single-quoted spans (contractions
+  // like "don't" stay intact) so a quoted heading cannot trigger signals.
+  const subject = lower.replace(/"[^"]*"|(?<=\s)'[^']*'(?=[\s.,;:!?]|$)/g, " ");
+  // A politeness lead ("please fix ...") does not change the imperative.
+  const lead = subject.replace(/^(?:(?:please|kindly)[\s,]+)+/, "");
+  const listItems = subject.split("\n").filter((line) => /^\s*(-|•|\d+[.)])\s+/.test(line)).length;
+  const strongSignals =
+    listItems >= 2 ||
+    /\b(and then|after that|followed by)\b/.test(subject) ||
+    /\b(across|throughout|entire|whole)\b[^.!?]*\b(codebase|repository|repo|project|modules?|packages?|files?)\b/.test(
+      subject,
+    );
+  const buildNoun =
+    /\b(implement|build|create|design|develop|ship)\b[^.!?]*\b(system|feature|plugin|extension|integration|workflow|service|cli|app|application|platform)\b/.test(
+      subject,
+    );
+  const ACTION_WORDS = "add|implement|create|fix|update|remove|write|refactor|migrate|test";
+  const EDIT_STARTERS = "fix|change|rename|update|remove|delete|add|bump|correct|adjust|tweak|set";
+  const hasTwoActionWords = new RegExp(
+    `\\b(?:${ACTION_WORDS})\\b[^.!?]*\\b(?:${ACTION_WORDS})\\b`,
+  ).test(subject);
+  const smallEdit =
+    lead.split(/\s+/).length <= 12 && new RegExp(`^(?:${EDIT_STARTERS})\\b`).test(lead);
+  const firstImperative = new RegExp(`^(?:${EDIT_STARTERS}|${ACTION_WORDS})\\b`).test(lead);
+  // A question is never routed to a planner, however many workflow keywords it
+  // contains: questions stay in normal Pi. Length alone never routes either.
+  if (
+    /\?$/.test(trimmed) ||
+    /^(what|how|why|when|where|who|whom|which|can|could|would|should|is|are|do|does|did|explain|describe|summarize)\b/.test(
+      lower,
+    )
+  )
+    return "normal";
+  // A coordinated second imperative ("fix the test and migrate ...", "fix the
+  // test, then migrate ...", "..., and carefully migrate ...", or a second
+  // imperative sentence) is at least ambiguous and must ask first.
+  const coordinatedImperative = new RegExp(
+    `\\b(?:and|then)\\s+(?:\\w+ly\\s+)?(?:${ACTION_WORDS})\\b|[.!?,;]\\s+(?:\\w+ly\\s+)?(?:${ACTION_WORDS})\\b|—\\s*(?:\\w+ly\\s+)?(?:${ACTION_WORDS})\\b`,
+  ).test(lead);
+  if (strongSignals) return "workflow";
+  // A coordinated second imperative after any leading imperative verb
+  // ("rename the column, then migrate the database") must ask first, even
+  // when neither signal below matched.
+  if (coordinatedImperative && firstImperative) return "ambiguous";
+  if (buildNoun || hasTwoActionWords) {
+    if (smallEdit) {
+      // A lone small edit stays normal even when it names a built thing
+      // ("change the build service label") or its second action word is a noun
+      // ("fix the update button label", "fix the test name"). A coordinated
+      // second imperative already returned "ambiguous" above.
+      return "normal";
+    }
+    return "workflow";
+  }
+  if (smallEdit) return "normal";
+  return "ambiguous";
+};
+
+/**
+ * JSON-quote a result-reference part for the consent display, escaping every
+ * non-printable-ASCII code unit as \uXXXX so invisible characters (e.g. U+200B)
+ * stay visible and distinct instead of rendering like their absence.
+ */
+const quotedRefPart = (value: string): string =>
+  JSON.stringify(value).replace(
+    /[^\x20-\x7E]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+
+/** The plan and enforceable limits shown for consent before first dispatch. */
+const describePreparedLaunch = (prepared: PreparedLaunch): string => {
+  const { limits } = prepared;
+  return [
+    "Workflow plan (nothing dispatched yet)",
+    `Scope: ${prepared.scope}`,
+    "Steps:",
+    ...prepared.steps.map((step, index) =>
+      [
+        `${index + 1}. ${step.id} (profile: ${step.profile}; depends on: ${step.dependsOn.join(", ") || "none"})`,
+        `   ${step.prompt}`,
+        `   cwd: ${step.settings.cwd}`,
+        `   tools: ${
+          step.settings.tools === undefined
+            ? "profile defaults"
+            : `allow [${(step.settings.tools.allow ?? []).join(", ")}] deny [${(step.settings.tools.deny ?? []).join(", ")}]`
+        }`,
+        `   step deadline: ${step.settings.timeoutMs} ms`,
+        ...(step.resultRefs !== undefined && step.resultRefs.length > 0
+          ? [
+              `   resultRefs: ${step.resultRefs.map((ref) => (ref.key === undefined ? quotedRefPart(ref.stepId) : `${quotedRefPart(ref.stepId)} key ${quotedRefPart(ref.key)}`)).join(", ")}`,
+            ]
+          : []),
+        ...(step.outputSchema !== undefined
+          ? [`   outputSchema: ${JSON.stringify(step.outputSchema)}`]
+          : []),
+      ].join("\n"),
+    ),
+    `Limits: at most ${limits.maxSteps} steps per plan; ${limits.parallelSteps} parallel steps per run; ${limits.activeRuns} active workflow runs; ${limits.childSlots} child slots; ${limits.capacityWaitMs} ms capacity wait; ${limits.stepDeadlineMs} ms per-step deadline; ${limits.resultLimitBytes} bytes per serialized result; ${limits.abortGraceMs} ms abort grace; ${limits.journalQuotaBytes} bytes journal quota`,
+    "Tool policy is declarative, not a sandbox. Approving starts the workflow in the background.",
+  ].join("\n");
 };
 
 function registerTools(
@@ -274,6 +393,29 @@ export function createSubagentsExtension(config: Config) {
     );
     let active: { id: string; ctx: ExtensionContext } | undefined;
     let unloaded = false;
+    // Session routing is in-memory and session-local: every session_start (startup,
+    // /new, /resume, /fork, reload) resets it to off.
+    let sessionMode = false;
+    // When the last prompt entered the input hooks (any source). sendNormalPi
+    // waits out a quiet window after it, because Pi counts neither pending
+    // prompt preflights in isIdle nor exposes them any other way.
+    let lastPromptAt = 0;
+    // Foreign prompt submissions whose input hooks ran but whose run has not
+    // started yet (agent_start resolves one; our own handled returns resolve
+    // theirs). sendNormalPi waits while any are in flight: a foreign
+    // preflight held open in a later hook would otherwise pass the streaming
+    // check together with our send and one of the two runs would be rejected.
+    let foreignPreflights = 0;
+    // Input-handler invocations currently running (ours included). The
+    // sendNormalPi escape never fires while one is active, so a prompt held
+    // in our own hooks (e.g. at a select) can never be timed out.
+    let inputHandlersActive = 0;
+    // Text of our in-flight normal-Pi resubmission, so its own input-hook entry
+    // is not counted as a foreign preflight.
+    let sendingText: string | undefined;
+    const resolveForeignPreflight = () => {
+      foreignPreflights = Math.max(0, foreignPreflights - 1);
+    };
     const session = (ctx: ExtensionContext) => {
       if (unloaded) throw new RunFailure("invalid_state", "Subagent extension is unloaded");
       const manager = ctx.sessionManager;
@@ -303,7 +445,11 @@ export function createSubagentsExtension(config: Config) {
       input: unknown,
       ctx: ExtensionContext,
       signal?: AbortSignal,
-      options: { human?: boolean; planningAccess?: PlanningAccess } = {},
+      options: {
+        human?: boolean;
+        planningAccess?: PlanningAccess;
+        consent?: ConsentPrompt;
+      } = {},
     ): Promise<WorkflowReply> {
       const human = options.human ?? false;
       const planningAccess =
@@ -328,17 +474,297 @@ export function createSubagentsExtension(config: Config) {
         if (action && !workflowActions.has(action) && !(human && action === "recover"))
           throw new RunFailure("unsupported_method", "Unsupported workflow action");
         const request = checked(human ? workflowCommandParams : workflowParams, input);
-        return await workflows.action(request, ctx, session(ctx), signal, planningAccess);
+        return await workflows.action(
+          request,
+          ctx,
+          session(ctx),
+          signal,
+          planningAccess,
+          options.consent,
+        );
       } catch (cause) {
         return { version: 1, action, ok: false, error: runError(cause) };
       }
     }
+    // Exactly one normal-Pi resubmission. Pi 1.7.0 rejects prompt submission while
+    // compaction or a branch summary runs (even queued delivery), and its extension
+    // sendUserMessage returns void — failures are reported through the runtime's
+    // error channel, so a rejected send can neither be caught nor retried here.
+    // Idle excludes compaction, branch summaries, and streaming alike, so wait for
+    // idle first and then send exactly once. The followUp delivery also covers a
+    // stream that starts during prompt preflight (which isIdle does not count):
+    // without it Pi would reject the submission once the hooks return. Two
+    // preflights can still overlap at run start (each passes the streaming check
+    // before either starts), so the wait also requires no foreign preflight in
+    // flight, no queued messages, and a quiet window since the last prompt
+    // entered the hooks. Pi exposes no preflight enumeration for submissions
+    // whose hooks have not reached our handler yet; the quiet window covers
+    // those, and the counter covers every submission that has.
+    const QUIET_MS = 250;
+    const sendNormalPi = async (
+      ctx: { isIdle: () => boolean; hasPendingMessages: () => boolean },
+      text: string,
+    ): Promise<void> => {
+      const owner = active;
+      const sessionAlive = () => !unloaded && active === owner;
+      let foreignBlockedMs = 0;
+      while (
+        sessionAlive() &&
+        (!ctx.isIdle() ||
+          ctx.hasPendingMessages() ||
+          foreignPreflights > 0 ||
+          Date.now() - lastPromptAt < QUIET_MS)
+      ) {
+        // A submission a later hook handled while idle resolves with no run,
+        // no settle, and no other observable completion, so its count can
+        // never clear. After 2s idle, unpending, quiet, and with no input
+        // handler of ours active, reset leaked counts rather than block the
+        // send forever. Accepted residual: a foreign preflight still held
+        // inside a later hook beyond that window loses its count — blocking
+        // every later send indefinitely would violate the exactly-one
+        // guarantee outright.
+        if (
+          foreignPreflights > 0 &&
+          inputHandlersActive === 0 &&
+          ctx.isIdle() &&
+          !ctx.hasPendingMessages() &&
+          Date.now() - lastPromptAt >= QUIET_MS
+        ) {
+          foreignBlockedMs += 100;
+          if (foreignBlockedMs > 2000) foreignPreflights = 0;
+        } else {
+          foreignBlockedMs = 0;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!sessionAlive()) return;
+      sendingText = text;
+      try {
+        await pi.sendUserMessage(text, { deliverAs: "followUp" });
+      } catch {
+        // A host that throws instead of queueing has dropped the request; resending
+        // could duplicate it if the failure was reported only after queueing.
+      }
+      sendingText = undefined;
+    };
+    // Normal Pi after a decline or failure is a separate explicit choice, never a
+    // default. The dialog names the run and quotes the original request so
+    // concurrent failures cannot be confused with each other.
+    const offerNormalPiChoice = async (text: string, ctx: ExtensionContext, runId?: string) => {
+      const excerpt = text.length > 80 ? `${text.slice(0, 77)}...` : text;
+      const heading =
+        runId === undefined
+          ? "Send this request through normal Pi instead?"
+          : `Send the request for workflow ${runId} through normal Pi instead?`;
+      const choice = await ctx.ui.select(`${heading}\n"${excerpt}"`, ["Use normal Pi", "Cancel"]);
+      if (choice === "Use normal Pi") await sendNormalPi(ctx, text);
+    };
+    // Fire-and-forget settle observer for a launched run: reports the durable final
+    // status once, never retries or replays, and never throws into its caller. Used by
+    // both the explicit /ultracode launch and session-triggered launches. Session-
+    // triggered launches additionally offer normal Pi afterwards as a separate choice.
+    const watchRun = (
+      runId: string,
+      ctx: ExtensionContext,
+      offerNormalPi?: (failedRunId: string) => Promise<void>,
+    ) => {
+      void workflows
+        .settledStatus(runId, ctx)
+        .then((status) => {
+          if (unloaded) return;
+          try {
+            if (!status) {
+              ctx.ui.notify(
+                JSON.stringify({
+                  version: 1,
+                  action: "status",
+                  ok: false,
+                  error: { code: "unknown_run", message: "Workflow status is unavailable" },
+                }),
+                "error",
+              );
+              if (offerNormalPi) void offerNormalPi(runId).catch(() => {});
+              return;
+            }
+            const report = {
+              version: 1,
+              action: "status" as const,
+              ok: true as const,
+              result: status,
+            };
+            const completed = status.state === "completed";
+            const message = completed
+              ? JSON.stringify(report)
+              : `${JSON.stringify(report)}\nThe run ended in state ${status.state}; work may already have had effects. Nothing was retried or replayed automatically. Inspect attempts with /workflow; resubmitting in normal Pi is a separate choice.`;
+            ctx.ui.notify(message, completed ? "info" : "error");
+            if (!completed && offerNormalPi) void offerNormalPi(runId).catch(() => {});
+          } catch {
+            // The session runtime may have been replaced before the run settled; the
+            // durable journal remains the report of record.
+          }
+        })
+        .catch((cause) => {
+          if (unloaded) return;
+          try {
+            ctx.ui.notify(
+              `${JSON.stringify({
+                version: 1,
+                action: "status",
+                ok: false,
+                error: runError(cause),
+              })}\nThe run was launched and work may already have had effects, but its final status is unavailable above. Nothing was retried or replayed automatically. Inspect attempts with /workflow; resubmitting in normal Pi is a separate choice.`,
+              "error",
+            );
+          } catch {
+            // The session runtime may have been replaced; the durable journal remains the report of record.
+          }
+          if (offerNormalPi) void offerNormalPi(runId).catch(() => {});
+        });
+    };
+    const consentPrompt =
+      (ctx: ExtensionContext): ConsentPrompt =>
+      async (prepared) => {
+        ctx.ui.notify(describePreparedLaunch(prepared), "info");
+        const choice = await ctx.ui.select("Run this workflow?", [
+          "Decline workflow",
+          "Approve workflow",
+        ]);
+        return choice === "Approve workflow";
+      };
+    const isSuccessfulLaunch = (
+      response: WorkflowReply,
+    ): response is Extract<WorkflowReply, { ok: true; action: "launch" }> =>
+      response.ok && response.action === "launch";
+    // The one-off project launch shared by /ultracode and session routing; callers
+    // keep their own consent, notification, and fallback handling around it.
+    const launchOneOff = (instructions: string, ctx: ExtensionContext, consent?: ConsentPrompt) =>
+      workflow(
+        {
+          version: 1,
+          action: "launch",
+          params: { scope: "project", source: { kind: "oneOff", instructions, inputs: {} } },
+        },
+        ctx,
+        undefined,
+        { human: true, planningAccess: "enabled", consent },
+      );
+    // One session-triggered launch attempt. The original prompt has not reached normal
+    // Pi; a declined or failed launch offers normal Pi as a separate explicit choice
+    // and resubmits the original exactly once only when that choice is made.
+    const launchSessionWorkflow = async (text: string, ctx: ExtensionContext) => {
+      const response = await launchOneOff(text, ctx, consentPrompt(ctx));
+      if (isSuccessfulLaunch(response)) {
+        try {
+          ctx.ui.notify(JSON.stringify(response), "info");
+        } catch {
+          // The journal remains the report of record; a failed notification must not
+          // fall through to replaying the original through normal Pi.
+        }
+        watchRun(response.result.id, ctx, (failedRunId) =>
+          offerNormalPiChoice(text, ctx, failedRunId),
+        );
+        return;
+      }
+      ctx.ui.notify(
+        `${JSON.stringify(response)}\nNo workflow steps started; nothing is retried or replayed automatically.`,
+        "error",
+      );
+      await offerNormalPiChoice(text, ctx);
+    };
     const unpublish = publishFacade(service, () => parent().id);
     const unsubscribe = subscribeRequests(pi.events, service, config, parent);
+    // A run start resolves one foreign preflight counted by the input handler.
+    pi.on("agent_start", () => {
+      resolveForeignPreflight();
+    });
+    // Queued submissions resolve during their run and later-hook-handled ones
+    // by the next settle; run-starting ones already resolved at agent_start.
+    // Drain any remainder so a leaked count cannot block sendNormalPi forever.
+    pi.on("agent_settled", () => {
+      foreignPreflights = 0;
+    });
     pi.on("session_start", async (_event, ctx) => {
       active = undefined;
+      sessionMode = false;
+      ctx.ui?.setStatus?.("ultracode", undefined);
       active = { id: session(ctx), ctx };
       await workflows.recover(ctx);
+    });
+    // Session routing intercepts only top-level interactive prompts delivered while
+    // idle. RPC prompts (child processes included), extension deliveries (including
+    // `skip` resubmissions), steering/follow-up deliveries during streaming, and
+    // image prompts always continue to normal Pi untouched.
+    pi.on("input", async (event, ctx) => {
+      inputHandlersActive += 1;
+      try {
+        lastPromptAt = Date.now();
+        const ownResubmission =
+          event.source === "extension" && sendingText !== undefined && event.text === sendingText;
+        // Streaming deliveries queue into the active run and (while it runs) never
+        // start a run of their own, so no agent_start will resolve them; counting
+        // them would leak a phantom preflight that blocks sendNormalPi forever.
+        if (!ownResubmission && event.streamingBehavior === undefined) foreignPreflights += 1;
+        // Resolve this submission's preflight at most once: the catch below must
+        // not consume another pending submission's count after the pre-launch
+        // resolution already resolved this one.
+        let preflightResolved = false;
+        const resolvePreflightOnce = () => {
+          if (preflightResolved) return;
+          preflightResolved = true;
+          resolveForeignPreflight();
+        };
+        if (unloaded || !sessionMode) return { action: "continue" };
+        if (event.source !== "interactive" || event.streamingBehavior !== undefined)
+          return { action: "continue" };
+        if (event.images && event.images.length > 0) return { action: "continue" };
+        if (!ctx.hasUI) return { action: "continue" };
+        try {
+          const route = classifySessionRequest(event.text);
+          if (route === "normal") return { action: "continue" };
+          if (route === "ambiguous") {
+            const choice = await ctx.ui.select(
+              "Ultracode session mode: run this request as a workflow or in normal Pi?",
+              ["Use normal Pi", "Run as workflow", "Cancel"],
+            );
+            if (choice === "Use normal Pi") return { action: "continue" };
+            if (choice !== "Run as workflow") {
+              resolvePreflightOnce();
+              return { action: "handled" };
+            }
+          }
+          // Routing is decided: this prompt is handled whichever way the launch
+          // ends, so resolve its preflight before launching — decline/failure
+          // offers resubmit through sendNormalPi from inside the launch.
+          resolvePreflightOnce();
+          // Release this invocation's active slot while launching so decline/
+          // failure offers resubmitting through sendNormalPi are not blocked
+          // by our own presence; this submission's count is already resolved.
+          inputHandlersActive -= 1;
+          try {
+            await launchSessionWorkflow(event.text, ctx);
+          } finally {
+            inputHandlersActive += 1;
+          }
+          return { action: "handled" };
+        } catch {
+          // A routing failure must never silently send the prompt to normal Pi:
+          // consume it, start nothing, and let the user retype or turn routing off.
+          // launchSessionWorkflow guards every post-launch step, so a run that
+          // already launched can never be replayed through this path either.
+          try {
+            ctx.ui.notify(
+              "Ultracode session routing failed before dispatch; nothing was started and the request was not sent to normal Pi. Retype the request, or turn routing off with /ultracode off.",
+              "error",
+            );
+          } catch {
+            // The prompt stays consumed even if the failure cannot be reported.
+          }
+          resolvePreflightOnce();
+          return { action: "handled" };
+        }
+      } finally {
+        inputHandlersActive -= 1;
+      }
     });
     pi.on("session_shutdown", async () => {
       unloaded = true;
@@ -381,34 +807,35 @@ export function createSubagentsExtension(config: Config) {
       description: "Launch one background workflow from an explicit request",
       handler: async (args, ctx) => {
         const parsed = parseUltracode(args);
-        let response: WorkflowReply;
-        if (parsed.kind === "request")
-          response = await workflow(
-            {
-              version: 1,
-              action: "launch",
-              params: {
-                scope: "project",
-                source: { kind: "oneOff", instructions: parsed.request, inputs: {} },
-              },
-            },
-            ctx,
-            undefined,
-            { human: true, planningAccess: "enabled" },
+        if (parsed.kind === "on") {
+          sessionMode = true;
+          ctx.ui.setStatus?.("ultracode", "session mode on");
+          ctx.ui.notify(
+            "Ultracode session mode is on for this session. Substantive requests will ask before running as a workflow; use /ultracode skip <request> to send one request through normal Pi.",
+            "info",
           );
+          return;
+        }
+        if (parsed.kind === "off") {
+          sessionMode = false;
+          ctx.ui.setStatus?.("ultracode", undefined);
+          ctx.ui.notify("Ultracode session mode is off for this session.", "info");
+          return;
+        }
+        if (parsed.kind === "skip") {
+          // Exactly one request through normal Pi; the mode does not change. The
+          // extension source keeps this delivery out of session routing itself.
+          await sendNormalPi(ctx, parsed.request);
+          return;
+        }
+        let response: WorkflowReply;
+        if (parsed.kind === "request") response = await launchOneOff(parsed.request, ctx);
         else
           response = {
             version: 1,
             action: "launch",
             ok: false,
-            error:
-              parsed.kind === "reserved"
-                ? {
-                    code: "unsupported_capability",
-                    message:
-                      "Session routing is not available; /ultracode launches one explicit request only",
-                  }
-                : { code: "invalid_request", message: "Expected a request to launch" },
+            error: { code: "invalid_request", message: "Expected a request to launch" },
           };
         ctx.ui.notify(
           response.ok
@@ -416,58 +843,7 @@ export function createSubagentsExtension(config: Config) {
             : `${JSON.stringify(response)}\nNo workflow steps started; nothing is retried or replayed automatically. Normal Pi remains an explicit separate choice.`,
           response.ok ? "info" : "error",
         );
-        if (response.ok && response.action === "launch") {
-          const runId = response.result.id;
-          void workflows
-            .settledStatus(runId, ctx)
-            .then((status) => {
-              if (unloaded) return;
-              if (!status) {
-                ctx.ui.notify(
-                  JSON.stringify({
-                    version: 1,
-                    action: "status",
-                    ok: false,
-                    error: { code: "unknown_run", message: "Workflow status is unavailable" },
-                  }),
-                  "error",
-                );
-                return;
-              }
-              const report = {
-                version: 1,
-                action: "status" as const,
-                ok: true as const,
-                result: status,
-              };
-              const completed = status.state === "completed";
-              const message = completed
-                ? JSON.stringify(report)
-                : `${JSON.stringify(report)}\nThe run ended in state ${status.state}; work may already have had effects. Nothing was retried or replayed automatically. Inspect attempts with /workflow; resubmitting in normal Pi is a separate choice.`;
-              try {
-                ctx.ui.notify(message, completed ? "info" : "error");
-              } catch {
-                // The session runtime may have been replaced before the run settled; the
-                // durable journal remains the report of record.
-              }
-            })
-            .catch((cause) => {
-              if (unloaded) return;
-              try {
-                ctx.ui.notify(
-                  `${JSON.stringify({
-                    version: 1,
-                    action: "status",
-                    ok: false,
-                    error: runError(cause),
-                  })}\nThe run was launched and work may already have had effects, but its final status is unavailable above. Nothing was retried or replayed automatically. Inspect attempts with /workflow; resubmitting in normal Pi is a separate choice.`,
-                  "error",
-                );
-              } catch {
-                // The session runtime may have been replaced; the durable journal remains the report of record.
-              }
-            });
-        }
+        if (isSuccessfulLaunch(response)) watchRun(response.result.id, ctx);
       },
     });
   };

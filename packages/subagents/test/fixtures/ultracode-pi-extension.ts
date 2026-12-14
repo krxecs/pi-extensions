@@ -32,6 +32,8 @@ export default function ultracodePiTestExtension(pi: ExtensionAPI) {
                         const result = notify(...notifyArgs);
                         const message = notifyArgs[0];
                         if (typeof message === "string") {
+                          if (message.startsWith("Ultracode session mode is"))
+                            resolveNotification();
                           try {
                             const envelope = JSON.parse(message.split("\n", 1)[0]);
                             if (

@@ -71,6 +71,38 @@ type WorkflowRunState = "active" | "interrupted" | "completed" | "failed" | "sto
 type Launch = Extract<WorkflowRequest, { action: "launch" }>["params"];
 type Scope = Launch["scope"];
 export type PlanningAccess = "enabled" | "disabled";
+/** The enforceable launch limits a consent prompt presents and the engine enforces. */
+export type LaunchLimits = {
+  maxSteps: number;
+  parallelSteps: number;
+  activeRuns: number;
+  childSlots: number;
+  capacityWaitMs: number;
+  stepDeadlineMs: number;
+  resultLimitBytes: number;
+  abortGraceMs: number;
+  journalQuotaBytes: number;
+};
+/**
+ * The resolved launch presented for consent before any journal or dispatch exists:
+ * the steps with their effective settings, plus every enforceable limit the launch
+ * was admitted under.
+ */
+export type PreparedLaunch = {
+  scope: Scope;
+  steps: {
+    id: string;
+    prompt: string;
+    profile: string;
+    dependsOn: string[];
+    settings: WorkflowSettings;
+    resultRefs?: { stepId: string; key?: string }[];
+    outputSchema?: unknown;
+  }[];
+  limits: LaunchLimits;
+};
+/** Session-routing consent checkpoint: resolve true to freeze and dispatch the prepared launch. */
+export type ConsentPrompt = (prepared: PreparedLaunch) => Promise<boolean>;
 export type WorkflowReply =
   | Awaited<ReturnType<WorkflowService["action"]>>
   | { version: 1; action: string; ok: false; error: RunError };
@@ -1174,6 +1206,7 @@ export class WorkflowService {
     sessionId: string,
     signal: AbortSignal | undefined,
     planningAccess: PlanningAccess,
+    consent?: ConsentPrompt,
   ) {
     const { scope, source, settings: runSettings } = structuredClone(request);
     // Authorize the scope and validate caller-controlled inputs and settings before any model
@@ -1302,6 +1335,45 @@ export class WorkflowService {
           base,
           profileBase,
         });
+      }
+      // Session-routing consent stands between resolution and every durable or
+      // dispatched effect: the prepared plan and its enforceable limits are shown
+      // and approved before a journal, lease, or child exists. Decline is a typed
+      // pre-dispatch failure, never a partial run.
+      if (consent !== undefined) {
+        const preparedSteps = steps.flatMap((step) => {
+          const resolvedStep = resolved.get(step.id);
+          return resolvedStep === undefined
+            ? []
+            : [
+                {
+                  id: step.id,
+                  prompt: step.prompt,
+                  profile: step.profile,
+                  dependsOn: [...step.dependsOn],
+                  settings: resolvedStep.settings,
+                  ...(step.resultRefs !== undefined ? { resultRefs: step.resultRefs } : {}),
+                  ...(step.outputSchema !== undefined ? { outputSchema: step.outputSchema } : {}),
+                },
+              ];
+        });
+        if (preparedSteps.length !== steps.length)
+          throw new RunFailure("internal_error", "Resolved launch steps are incomplete");
+        const limits: LaunchLimits = {
+          maxSteps: this.maxSteps,
+          parallelSteps: this.parallelSteps,
+          activeRuns: this.activeRuns,
+          childSlots: this.capacity.limit,
+          capacityWaitMs: this.capacityWaitMs,
+          stepDeadlineMs: this.stepDeadlineMs,
+          resultLimitBytes: this.resultLimitBytes,
+          abortGraceMs: this.abortGraceMs,
+          journalQuotaBytes: this.journalQuotaBytes,
+        };
+        const approved = await consent({ scope, steps: preparedSteps, limits });
+        if (!approved)
+          throw new RunFailure("consent_declined", "Workflow launch declined before dispatch");
+        this.assertNotClosing();
       }
       const location = await storage(ctx, scope, true);
       const id = randomUUID();
@@ -2007,11 +2079,12 @@ export class WorkflowService {
     sessionId: string,
     signal: AbortSignal | undefined,
     planningAccess: PlanningAccess,
+    consent?: ConsentPrompt,
   ) {
     if (request.action === "launch")
       return success(
         "launch",
-        await this.launch(request.params, ctx, sessionId, signal, planningAccess),
+        await this.launch(request.params, ctx, sessionId, signal, planningAccess, consent),
       );
     const { id } = request.params;
     if (!uuid.test(id)) throw new RunFailure("invalid_request", "Invalid workflow ID");

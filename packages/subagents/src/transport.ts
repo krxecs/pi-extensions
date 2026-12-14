@@ -28,6 +28,7 @@ export const RUN_ERROR_CODES = [
   "result_invalid",
   "result_unavailable",
   "planner_failed",
+  "consent_declined",
   "internal_error",
 ] as const;
 export type RunErrorCode = (typeof RUN_ERROR_CODES)[number];
