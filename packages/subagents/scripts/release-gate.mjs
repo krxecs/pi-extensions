@@ -237,6 +237,34 @@ function formatMarkdownReport(summary, { includeVolatile = false } = {}) {
   return lines.join("\n");
 }
 
+export async function writeReleaseOutputs(summary, options, reportDocPath = defaultReportDoc) {
+  const deterministicDoc = formatMarkdownReport(summary, { includeVolatile: false });
+  if (options.outMd) {
+    await mkdir(path.dirname(options.outMd), { recursive: true });
+    await writeFile(options.outMd, formatMarkdownReport(summary, { includeVolatile: true }));
+  }
+  if (options.outJson) {
+    await mkdir(path.dirname(options.outJson), { recursive: true });
+    await writeFile(options.outJson, `${JSON.stringify(summary, null, 2)}\n`);
+  }
+  if (!summary.releaseAllowed) {
+    return false;
+  }
+  if (options.writeDoc) {
+    await mkdir(path.dirname(reportDocPath), { recursive: true });
+    await writeFile(reportDocPath, deterministicDoc);
+  }
+  if (options.checkDoc) {
+    const existing = await readFile(reportDocPath, "utf8");
+    if (existing !== deterministicDoc) {
+      throw new Error(
+        `Checked-in ${path.relative(repoRoot, reportDocPath)} is out of sync with live release gate evidence. Re-run with --write-doc.`,
+      );
+    }
+  }
+  return true;
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const workDir = await mkdtemp(path.join(tmpdir(), "pixt-release-gate-"));
@@ -308,35 +336,12 @@ async function main() {
       },
     };
 
-    const deterministicDoc = formatMarkdownReport(summary, { includeVolatile: false });
-    if (options.outMd) {
-      await mkdir(path.dirname(options.outMd), { recursive: true });
-      await writeFile(options.outMd, formatMarkdownReport(summary, { includeVolatile: true }));
-    }
-    if (options.outJson) {
-      await mkdir(path.dirname(options.outJson), { recursive: true });
-      await writeFile(options.outJson, `${JSON.stringify(summary, null, 2)}\n`);
-    }
-
-    if (!releaseAllowed) {
+    if (!(await writeReleaseOutputs(summary, options, defaultReportDoc))) {
       console.error(
         `Release gate BLOCKED: ${failedTests} failed, ${skippedTests} skipped core tests. Details: ${JSON.stringify(skippedOrFailed)}`,
       );
       process.exitCode = 1;
       return;
-    }
-
-    if (options.writeDoc) {
-      await mkdir(path.dirname(defaultReportDoc), { recursive: true });
-      await writeFile(defaultReportDoc, deterministicDoc);
-    }
-    if (options.checkDoc) {
-      const existing = await readFile(defaultReportDoc, "utf8");
-      if (existing !== deterministicDoc) {
-        throw new Error(
-          `Checked-in ${path.relative(repoRoot, defaultReportDoc)} is out of sync with live release gate evidence. Re-run with --write-doc.`,
-        );
-      }
     }
     console.log(
       `Release gate PASSED: ${passedTests} core tests passed across ${suites.length} suites (0 failed, 0 skipped).`,

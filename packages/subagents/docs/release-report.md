@@ -14,12 +14,12 @@ Release status: **PASS (release unblocked)**
 
 ## Core proof evidence
 
-Totals: **246 passed**, **0 failed**, **0 skipped** across **17 core suites**.
+Totals: **247 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 
 | Suite | Passed | Failed | Skipped | Coverage |
 | --- | ---: | ---: | ---: | --- |
 | `test/object.test.mjs` | 3 | 0 | 0 | JSON and schema nesting boundary unit proofs |
-| `test/v1-contract-fixtures.test.mjs` | 6 | 0 | 0 | Machine-readable v1 snapshot and positive/negative fixtures |
+| `test/v1-contract-fixtures.test.mjs` | 7 | 0 | 0 | Machine-readable v1 snapshot and positive/negative fixtures |
 | `test/direct-contract.test.mjs` | 14 | 0 | 0 | Direct v1 event bus, typed facade, tool shapes, and channel absence |
 | `test/reference-differential.test.mjs` | 5 | 0 | 0 | Pinned @gotgenes/pi-subagents 25.0.5 differential traces and schemas |
 | `test/rpc-baseline.test.mjs` | 8 | 0 | 0 | Real Pi 1.7.0 RPC startup, correlation, and settlement baseline |

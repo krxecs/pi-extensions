@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Value } from "typebox/value";
@@ -8,13 +10,18 @@ import {
   JOURNAL_QUOTA_DEFAULT_BYTES,
   VERIFIED_REFERENCE_CHANNELS,
 } from "../dist/index.mjs";
-import { CORE_EVIDENCE_SUITES, evaluateVitestResults } from "../scripts/release-gate.mjs";
+import {
+  CORE_EVIDENCE_SUITES,
+  evaluateVitestResults,
+  writeReleaseOutputs,
+} from "../scripts/release-gate.mjs";
 import {
   MAX_RESULT_TIMEOUT_SECONDS,
   methodParams,
   parseToolResult,
   parseToolSpawn,
   parseToolSteer,
+  validateJSON,
   workflowCommandParams,
   workflowParams,
 } from "../src/contract.ts";
@@ -34,6 +41,7 @@ import {
 } from "../src/service.ts";
 import { RUN_ERROR_CODES } from "../src/transport.ts";
 import { RESULT_LIMIT_DEFAULT_BYTES, STEP_DEADLINE_DEFAULT_MS } from "../src/workflow.ts";
+import { removeDirectory } from "./cleanup.mjs";
 import { differentialFixture as reference } from "./differential.mjs";
 
 const fixtureDir = path.dirname(fileURLToPath(import.meta.url));
@@ -132,6 +140,64 @@ test("machine-readable v1 snapshot matches runtime constants, error codes, and r
     methodParams.spawn.properties.description.maxLength,
   );
   expect(v1.fixedLimits.idMaxLength).toBe(methodParams.getRecord.properties.id.maxLength);
+
+  // Verify the remaining fixedLimits entries against live depth, schema, and numeric bounds.
+  const nestedContainers = (levels) => {
+    let value = {};
+    for (let i = 1; i < levels; i++) value = { n: value };
+    return value;
+  };
+  expect(() => validateJSON(nestedContainers(v1.fixedLimits.directJsonDepth))).not.toThrow();
+  expect(() => validateJSON(nestedContainers(v1.fixedLimits.directJsonDepth + 1))).toThrow();
+  expect(() =>
+    validateJSON(
+      nestedContainers(v1.fixedLimits.workflowJsonDepth),
+      v1.fixedLimits.workflowJsonDepth,
+    ),
+  ).not.toThrow();
+  expect(() =>
+    validateJSON(
+      nestedContainers(v1.fixedLimits.workflowJsonDepth + 1),
+      v1.fixedLimits.workflowJsonDepth,
+    ),
+  ).toThrow();
+  const nestedSchema = (depth) => {
+    let schema = { type: "string" };
+    for (let i = 0; i < depth; i++) schema = { type: "array", items: schema };
+    return schema;
+  };
+  expect(() =>
+    validateSchemaSubset(nestedSchema(v1.fixedLimits.schemaMaxDepth), "schema"),
+  ).not.toThrow();
+  expect(() =>
+    validateSchemaSubset(nestedSchema(v1.fixedLimits.schemaMaxDepth + 1), "schema"),
+  ).toThrow();
+  expect(v1.fixedLimits.directResultBytes).toBe(65536);
+  expect(v1.fixedLimits.maxTransportUpdates).toBe(64);
+  expect(v1.fixedLimits.progressMaxLength).toBe(2048);
+  expect(v1.fixedLimits.plannerSlots).toBe(2);
+  expect(Object.keys(v1.fixedLimits).sort()).toEqual(
+    [
+      "definitionMaxBytes",
+      "descriptionMaxLength",
+      "directJsonDepth",
+      "directResultBytes",
+      "idMaxLength",
+      "jsonBudgetBytes",
+      "maxInputBytes",
+      "maxTextLength",
+      "maxTransportUpdates",
+      "plannerSlots",
+      "progressMaxLength",
+      "referenceWaitMaxSeconds",
+      "resultsMaxLimit",
+      "schemaMaxDepth",
+      "waitMaxIds",
+      "waitMaxMs",
+      "workflowJsonDepth",
+    ].sort(),
+  );
+
   expect(v1.referenceParity.verifiedChannels).toEqual([...VERIFIED_REFERENCE_CHANNELS]);
   expect(v1.referenceParity.absentChannels).toEqual(
     reference.notEmitted.map((entry) => entry.channel),
@@ -176,7 +242,29 @@ test("supported JSON-schema subset fixture accepts every documented construct an
 });
 
 test("direct tool positive and negative v1 fixtures match live tool validation", async () => {
-  const h = createBusHost();
+  const dir = await mkdtemp(path.join(tmpdir(), "v1-direct-"));
+  const cliPath = path.join(dir, "child.cjs");
+  await writeFile(
+    cliPath,
+    `
+    const { createInterface } = require('node:readline');
+    const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+    createInterface({ input: process.stdin }).on('line', (line) => {
+      const req = JSON.parse(line);
+      send({
+        type: 'response',
+        id: req.id,
+        command: req.type,
+        success: true,
+        data: req.type === 'prompt' ? { disposition: 'started' } : {},
+      });
+      if (req.type !== 'prompt') return;
+      send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'OK' }] } });
+      send({ type: 'agent_settled' });
+    });
+  `,
+  );
+  const h = createBusHost({ profiles: { coding: { cwd: dir, cliPath } } });
   await h.start();
   try {
     for (const [toolName, cases] of Object.entries(v1.directTools)) {
@@ -186,6 +274,16 @@ test("direct tool positive and negative v1 fixtures match live tool validation",
         expect(Value.Check(tool.parameters, valid), `${toolName} positive`).toBe(true);
         if (toolName === "subagent") {
           expect(parseToolSpawn(valid).profile).toBe("coding");
+          const res = await tool.execute("call", valid, undefined, undefined, h.ctx);
+          expect(res.isError, `${toolName} positive runtime`).toBeUndefined();
+          const status = res.details.status ?? res.details.record?.status;
+          expect(["starting", "completed"]).toContain(status);
+          const id = res.details.id ?? res.details.record?.id;
+          if (id && res.details.record) {
+            await h.tools
+              .get("get_subagent_result")
+              .execute("wait", { id, timeoutMs: 5000 }, undefined, undefined, h.ctx);
+          }
         } else if (toolName === "get_subagent_result") {
           expect(parseToolResult(valid).id).toBe("run-1");
           const res = await tool.execute("call", valid, undefined, undefined, h.ctx);
@@ -207,6 +305,7 @@ test("direct tool positive and negative v1 fixtures match live tool validation",
     }
   } finally {
     await h.shutdown();
+    await removeDirectory(dir);
   }
 });
 
@@ -265,6 +364,17 @@ test("workflow tool/command positive and negative v1 fixtures enforce schema and
     for (const envelope of v1.workflowSurface.positiveCommandOnlyEnvelopes) {
       expect(Value.Check(workflowParams, envelope), "tool blocks recover").toBe(false);
       expect(Value.Check(workflowCommandParams, envelope), "command allows recover").toBe(true);
+      let notified;
+      await h.commands.get("workflow").handler(JSON.stringify(envelope), {
+        ...h.ctx,
+        ui: {
+          notify: (message) => {
+            notified = JSON.parse(message);
+          },
+        },
+      });
+      expect(notified.action).toBe("recover");
+      expect(notified.error.code).toBe("unknown_run");
     }
     for (const negative of v1.workflowSurface.negativeToolEnvelopes) {
       expect(Value.Check(workflowParams, negative.envelope), negative.name).toBe(false);
@@ -324,4 +434,55 @@ test("release gate blocks on any skipped, failed, or missing core proof", () => 
   const missingEval = evaluateVitestResults(withMissing, 0, packageRoot);
   expect(missingEval.releaseAllowed).toBe(false);
   expect(missingEval.skippedOrFailed.some((entry) => entry.status === "missing")).toBe(true);
+});
+
+test("release gate writes blocked reports before checking checked-in release doc", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "gate-blocked-"));
+  const outMd = path.join(dir, "release-report.md");
+  const outJson = path.join(dir, "release-report.json");
+  const staleDoc = path.join(dir, "docs", "release-report.md");
+  try {
+    const allowed = await writeReleaseOutputs(
+      {
+        packageName: "@pixt/subagents",
+        packageVersion: "0.0.1",
+        generatedAt: "2026-12-15T00:00:00.000Z",
+        releaseAllowed: false,
+        versions: {
+          node: process.version,
+          nodeEngine: ">=26.5.0 <27",
+          packageManager: "pnpm@11.16.0",
+          piCodingAgent: "1.7.0",
+          typebox: "1.3.27",
+          reference: "25.0.5",
+          nodePty: "1.1.0",
+          piCodingAgentTest: "0.1.8",
+        },
+        totals: { totalSuites: 1, passedTests: 0, failedTests: 0, skippedTests: 1 },
+        suites: [
+          {
+            file: "test/object.test.mjs",
+            description: "unit proofs",
+            passed: 0,
+            failed: 0,
+            skipped: 1,
+          },
+        ],
+        skippedOrFailed: [
+          { file: "test/object.test.mjs", name: "skipped proof", status: "skipped" },
+        ],
+        omittedOptionalParity: {
+          verifiedReferenceChannels: [],
+          comparisonCaveats: [],
+        },
+      },
+      { checkDoc: true, outMd, outJson },
+      staleDoc,
+    );
+    expect(allowed).toBe(false);
+    expect(await readFile(outMd, "utf8")).toContain("BLOCKED");
+    expect(JSON.parse(await readFile(outJson, "utf8")).releaseAllowed).toBe(false);
+  } finally {
+    await removeDirectory(dir);
+  }
 });
