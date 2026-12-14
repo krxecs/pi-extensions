@@ -14,7 +14,7 @@ Release status: **PASS (release unblocked)**
 
 ## Core proof evidence
 
-Totals: **247 passed**, **0 failed**, **0 skipped** across **17 core suites**.
+Totals: **252 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 
 | Suite | Passed | Failed | Skipped | Coverage |
 | --- | ---: | ---: | ---: | --- |
@@ -32,8 +32,8 @@ Totals: **247 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 | `test/journal-quota.test.mjs` | 6 | 0 | 0 | Durable workflow journal quota, result headroom, and terminal-only pruning |
 | `test/bounds-and-load.test.mjs` | 8 | 0 | 0 | Numeric defaults, override bounds, aggregate simultaneous load, and config-shift takeover |
 | `test/ultracode.test.mjs` | 23 | 0 | 0 | /ultracode command parsing, launches, and planner/runner bounds |
-| `test/session-routing.test.mjs` | 29 | 0 | 0 | Session-local /ultracode routing, consent checkpoint, and explicit normal-Pi choice |
-| `test/ultracode.pi.integration.test.mjs` | 8 | 0 | 0 | Real Pi 1.7.0 interactive TUI/PTY routing and command integration |
+| `test/session-routing.test.mjs` | 32 | 0 | 0 | Session-local /ultracode routing, consent checkpoint, and explicit normal-Pi choice |
+| `test/ultracode.pi.integration.test.mjs` | 10 | 0 | 0 | Real Pi 1.7.0 interactive TUI/PTY routing and command integration |
 | `test/pack-smoke.test.mjs` | 1 | 0 | 0 | Packed @pixt/subagents tarball install, TS/ESM consumer, and real Pi 1.7.0 load |
 
 ## Skipped and failed tests

@@ -290,8 +290,8 @@ test("Pi TUI reports an uncertain post-dispatch failure without replay", {
 
 // node-pty is a direct devDependency: the raw-TUI proofs below are required
 // acceptance evidence for #29, never optional skips.
-const waitForCodingRequests = async (fixture, sleep, start) => {
-  while (fixture.codingBodies.length < 2 && Date.now() - start < 30_000) {
+const waitForCodingRequests = async (fixture, sleep, targetCount = 2, start = Date.now()) => {
+  while (fixture.codingBodies.length < targetCount && Date.now() - start < 30_000) {
     await sleep(250);
   }
 };
@@ -397,7 +397,7 @@ test("Pi TUI session routing: ambiguity asks first, consent precedes dispatch, a
     proc.write("/new\r");
     await sleep(2_000);
     proc.write(`${substantive}\r`);
-    await waitForCodingRequests(fixture, sleep, Date.now());
+    await waitForCodingRequests(fixture, sleep, 2);
     expect(fixture.plannerBodies).toHaveLength(2);
     expect(fixture.codingBodies).toHaveLength(2);
     expect(fixture.codingBodies[1]).toContain(substantive);
@@ -429,9 +429,91 @@ test("Pi TUI session routing: a post-dispatch failure offers normal Pi as a sepa
     await waitForCount("through normal Pi instead?", 1);
     expect(fixture.codingBodies).toHaveLength(1);
     proc.write("\r"); // first option: Use normal Pi
-    await waitForCodingRequests(fixture, sleep, Date.now());
+    await waitForCodingRequests(fixture, sleep, 2);
     expect(fixture.codingBodies).toHaveLength(2);
     expect(fixture.codingBodies[1]).toContain(substantive);
+  } finally {
+    try {
+      proc.kill();
+    } catch {
+      // The process may already have exited; fixture teardown owns the rest.
+    }
+    await fixture.close();
+  }
+});
+
+test("Pi TUI session routing: questions, skip, decline fallback, and /ultracode off", {
+  timeout: 120_000,
+}, async () => {
+  const fixture = await createPiFixture();
+  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const substantive =
+    "implement a plugin system for the editor, and then add a workflow integration";
+  try {
+    await sleep(4_000);
+    proc.write("/ultracode on\r");
+    await waitForCount("session mode is on", 1);
+
+    // Ordinary questions stay in normal Pi without invoking the planner.
+    proc.write("what does this file do?\r");
+    await waitForCodingRequests(fixture, sleep, 1);
+    expect(fixture.plannerBodies).toHaveLength(0);
+    expect(fixture.codingBodies[0]).toContain("what does this file do?");
+
+    // /ultracode skip while session mode is on sends once to normal Pi and keeps mode on.
+    proc.write("/ultracode skip bypass routing once\r");
+    await waitForCodingRequests(fixture, sleep, 2);
+    expect(fixture.plannerBodies).toHaveLength(0);
+    expect(fixture.codingBodies[1]).toContain("bypass routing once");
+
+    // Decline workflow -> choosing "Use normal Pi" submits the original request once.
+    proc.write(`${substantive}\r`);
+    await waitForCount("Run this workflow?", 1);
+    proc.write("\x1b");
+    await waitForCount("Send this request through normal Pi instead?", 1);
+    proc.write("\r"); // first option: Use normal Pi
+    await waitForCodingRequests(fixture, sleep, 3);
+    expect(fixture.plannerBodies).toHaveLength(1);
+    expect(fixture.codingBodies[2]).toContain(substantive);
+
+    // /ultracode off disables routing for subsequent substantive prompts.
+    proc.write("/ultracode off\r");
+    await waitForCount("session mode is off", 1);
+    proc.write(`${substantive}\r`);
+    await waitForCodingRequests(fixture, sleep, 4);
+    expect(fixture.plannerBodies).toHaveLength(1);
+    expect(fixture.codingBodies[3]).toContain(substantive);
+  } finally {
+    try {
+      proc.kill();
+    } catch {
+      // The process may already have exited; fixture teardown owns the rest.
+    }
+    await fixture.close();
+  }
+});
+
+test("Pi TUI session routing: pre-dispatch planner failure offers normal Pi without workflow dispatch", {
+  timeout: 120_000,
+}, async () => {
+  const fixture = await createPiFixture({ plannerContent: "not-valid-plan-json" });
+  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const substantive =
+    "implement a plugin system for the editor, and then add a workflow integration";
+  try {
+    await sleep(4_000);
+    proc.write("/ultracode on\r");
+    await waitForCount("session mode is on", 1);
+    proc.write(`${substantive}\r`);
+    await waitForCount('"code":"planner_failed"', 1);
+    await waitForCount("Send this request through normal Pi instead?", 1);
+    expect(fixture.codingBodies).toHaveLength(0);
+    proc.write("\r"); // first option: Use normal Pi
+    await waitForCodingRequests(fixture, sleep, 1);
+    expect(fixture.plannerBodies).toHaveLength(1);
+    expect(fixture.codingBodies).toHaveLength(1);
+    expect(fixture.codingBodies[0]).toContain(substantive);
+    await expect(readdir(workflowDirectory(fixture.directory))).rejects.toThrow();
   } finally {
     try {
       proc.kill();
