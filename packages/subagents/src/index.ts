@@ -414,6 +414,12 @@ export function createSubagentsExtension(config: Config) {
     // hook observes them (or a short safety window expires) so async earlier hooks
     // cannot make ownResubmission miss and leak a foreignPreflights count.
     const pendingOwnSends: string[] = [];
+    const consumePendingOwnSend = (value: string): boolean => {
+      const idx = pendingOwnSends.indexOf(value);
+      if (idx === -1) return false;
+      pendingOwnSends.splice(idx, 1);
+      return true;
+    };
     const resolveForeignPreflight = () => {
       foreignPreflights = Math.max(0, foreignPreflights - 1);
     };
@@ -539,12 +545,10 @@ export function createSubagentsExtension(config: Config) {
         // could duplicate it if the failure was reported only after queueing.
       }
       if (!sent) {
-        const idx = pendingOwnSends.indexOf(text);
-        if (idx !== -1) pendingOwnSends.splice(idx, 1);
+        consumePendingOwnSend(text);
       } else {
         setTimeout(() => {
-          const idx = pendingOwnSends.indexOf(text);
-          if (idx !== -1) pendingOwnSends.splice(idx, 1);
+          consumePendingOwnSend(text);
         }, 2_000).unref();
       }
     };
@@ -723,14 +727,7 @@ export function createSubagentsExtension(config: Config) {
       inputHandlersActive += 1;
       try {
         lastPromptAt = Date.now();
-        let ownResubmission = false;
-        if (event.source === "extension") {
-          const ownIndex = pendingOwnSends.indexOf(event.text);
-          if (ownIndex !== -1) {
-            pendingOwnSends.splice(ownIndex, 1);
-            ownResubmission = true;
-          }
-        }
+        const ownResubmission = event.source === "extension" && consumePendingOwnSend(event.text);
         // Streaming deliveries queue into the active run and (while it runs) never
         // start a run of their own, so no agent_start will resolve them; counting
         // them would leak a phantom preflight that blocks sendNormalPi forever.

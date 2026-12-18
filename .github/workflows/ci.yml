@@ -31,21 +31,10 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check formatting and lint
-        run: pnpm lint:ci
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Build packages
-        run: pnpm build
-
-      - name: Test todo package
-        run: pnpm --filter @pixt/todo test
-
-      - name: Run subagents release gate and generate release report
+      - name: Run release gate and generate release report
         run: >-
           node packages/subagents/scripts/release-gate.mjs
+          --prepare
           --check-doc
           --out-md "${{ runner.temp }}/release-report.md"
           --out-json "${{ runner.temp }}/release-report.json"

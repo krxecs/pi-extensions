@@ -434,6 +434,31 @@ test("release gate blocks on any skipped, failed, or missing core proof", () => 
   const missingEval = evaluateVitestResults(withMissing, 0, packageRoot);
   expect(missingEval.releaseAllowed).toBe(false);
   expect(missingEval.skippedOrFailed.some((entry) => entry.status === "missing")).toBe(true);
+
+  const withEmpty = structuredClone(allPassing);
+  withEmpty.testResults[0].assertionResults = [];
+  const emptyEval = evaluateVitestResults(withEmpty, 0, packageRoot);
+  expect(emptyEval.releaseAllowed).toBe(false);
+  expect(emptyEval.totals.failedTests).toBe(1);
+  expect(emptyEval.skippedOrFailed.some((entry) => entry.status === "empty")).toBe(true);
+
+  const abortedEval = evaluateVitestResults(
+    {
+      success: false,
+      numPendingTests: 0,
+      numTodoTests: 0,
+      testResults: [],
+      reportError: "Vitest exited 1 without a readable JSON report",
+    },
+    1,
+    packageRoot,
+  );
+  expect(abortedEval.releaseAllowed).toBe(false);
+  expect(
+    abortedEval.skippedOrFailed.some(
+      (entry) => entry.file === "vitest" && entry.status === "failed",
+    ),
+  ).toBe(true);
 });
 
 test("release gate writes blocked reports before checking checked-in release doc", async () => {

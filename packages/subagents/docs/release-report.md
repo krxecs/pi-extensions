@@ -14,7 +14,7 @@ Release status: **PASS (release unblocked)**
 
 ## Core proof evidence
 
-Totals: **252 passed**, **0 failed**, **0 skipped** across **17 core suites**.
+Totals: **253 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 
 | Suite | Passed | Failed | Skipped | Coverage |
 | --- | ---: | ---: | ---: | --- |
@@ -28,7 +28,7 @@ Totals: **252 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 | `test/saved-workflow.test.mjs` | 9 | 0 | 0 | Saved definitions, frozen snapshots, deny-wins tool policy, and pre-dispatch rejection |
 | `test/planner-workflow.test.mjs` | 14 | 0 | 0 | Bounded instruction planner, one-off and saved instructions, and pre-dispatch failures |
 | `test/dependent-steps.test.mjs` | 26 | 0 | 0 | Workflow DAG fan-out/join, provenance, shared slots, and capacity expiry |
-| `test/continuation.test.mjs` | 17 | 0 | 0 | Cross-controller lease fencing, scope isolation, human recovery, and takeover |
+| `test/continuation.test.mjs` | 18 | 0 | 0 | Cross-controller lease fencing, scope isolation, human recovery, and takeover |
 | `test/journal-quota.test.mjs` | 6 | 0 | 0 | Durable workflow journal quota, result headroom, and terminal-only pruning |
 | `test/bounds-and-load.test.mjs` | 8 | 0 | 0 | Numeric defaults, override bounds, aggregate simultaneous load, and config-shift takeover |
 | `test/ultracode.test.mjs` | 23 | 0 | 0 | /ultracode command parsing, launches, and planner/runner bounds |

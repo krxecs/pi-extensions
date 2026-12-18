@@ -1,7 +1,9 @@
-import { mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
@@ -1004,5 +1006,410 @@ test("continue re-resolves a run-level cwd override recorded at launch", {
     expect(f.requests()).toBe(1);
   } finally {
     await f.close();
+  }
+});
+
+const SUBAGENTS_EXT_URL = new URL("../dist/index.mjs", import.meta.url).href;
+
+const CONTROLLER_WORKER_SOURCE = `
+import { readFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { createInterface } from "node:readline";
+
+const crashWindow = process.env.CRASH_WINDOW;
+if (crashWindow) {
+  const req = createRequire(import.meta.url);
+  const fsp = req("node:fs/promises");
+  const origRename = fsp.rename;
+  let tripped = false;
+  fsp.rename = async (src, dest) => {
+    if (!tripped && dest.endsWith(".json") && !dest.includes(".lease.")) {
+      const journal = JSON.parse(readFileSync(src, "utf8"));
+      if (
+        crashWindow === "intent-before-dispatch" &&
+        journal.attempts?.some((a) => a.state === "running" && a.intentAt && !a.observation)
+      ) {
+        tripped = true;
+        await origRename(src, dest);
+        process.kill(process.pid, "SIGKILL");
+      }
+      if (
+        crashWindow === "observation-before-durable-write" &&
+        journal.attempts?.some(
+          (a) => a.state === "succeeded_observed" && a.observation?.kind === "observed",
+        )
+      ) {
+        tripped = true;
+        process.kill(process.pid, "SIGKILL");
+      }
+    }
+    return origRename(src, dest);
+  };
+  syncBuiltinESMExports();
+}
+
+const { createSubagentsExtension } = await import(process.env.SUBAGENTS_EXT_URL);
+const directory = process.env.WORK_DIR;
+const agentDir = process.env.AGENT_DIR;
+const sessionId = process.env.SESSION_ID ?? "controller-session";
+const tools = new Map();
+const commands = new Map();
+const entries = [];
+const profile = {
+  cwd: directory,
+  env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+  args: ["--provider", "smoke", "--model", "smoke-model"],
+};
+createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300 })({
+  registerTool(tool) {
+    tools.set(tool.name, tool);
+  },
+  registerCommand(name, command) {
+    commands.set(name, command);
+  },
+  on() {},
+  events: { on() {}, emit() {} },
+});
+const context = () => ({
+  cwd: directory,
+  isProjectTrusted: () => true,
+  sessionManager: {
+    getSessionId: () => sessionId,
+    getEntries: () => entries,
+    appendCustomEntry: (customType, data) => {
+      entries.push({ type: "custom", customType, data });
+      return String(entries.length);
+    },
+  },
+});
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+  const { seq, op, payload } = JSON.parse(line);
+  try {
+    let result;
+    if (op === "call") {
+      result = await tools.get("workflow").execute("call", payload, undefined, undefined, context());
+    } else if (op === "command") {
+      let notification;
+      await commands.get(payload.name).handler(payload.text, {
+        ...context(),
+        ui: {
+          notify: (message) => {
+            notification = JSON.parse(message);
+          },
+        },
+      });
+      result = notification;
+    }
+    process.stdout.write(JSON.stringify({ seq, ok: true, result }) + "\\n");
+  } catch (error) {
+    process.stdout.write(
+      JSON.stringify({
+        seq,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }) + "\\n",
+    );
+  }
+});
+`;
+
+async function spawnController(directory, agentDir, { sessionId = "parent-1", crashWindow } = {}) {
+  const workerPath = path.join(
+    directory,
+    `controller-${sessionId}-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`,
+  );
+  await writeFile(workerPath, CONTROLLER_WORKER_SOURCE);
+  const child = spawn(process.execPath, [workerPath], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      SUBAGENTS_EXT_URL,
+      WORK_DIR: directory,
+      AGENT_DIR: agentDir,
+      SESSION_ID: sessionId,
+      ...(crashWindow ? { CRASH_WINDOW: crashWindow } : {}),
+    },
+  });
+  let seq = 0;
+  const pending = new Map();
+  let exited = false;
+  const exitPromise = new Promise((resolve) => {
+    child.once("exit", (code, signal) => {
+      exited = true;
+      for (const [, entry] of pending) {
+        entry.reject(new Error(`Controller exited (${code ?? signal})`));
+      }
+      pending.clear();
+      resolve({ code, signal });
+    });
+  });
+  const rl = createInterface({ input: child.stdout });
+  rl.on("line", (line) => {
+    const msg = JSON.parse(line);
+    const entry = pending.get(msg.seq);
+    if (!entry) return;
+    pending.delete(msg.seq);
+    if (msg.ok) entry.resolve(msg.result);
+    else entry.reject(new Error(msg.error));
+  });
+  const send = (op, payload) =>
+    new Promise((resolve, reject) => {
+      if (exited) {
+        reject(new Error("Controller already exited"));
+        return;
+      }
+      const id = ++seq;
+      pending.set(id, { resolve, reject });
+      child.stdin.write(`${JSON.stringify({ seq: id, op, payload })}\n`);
+    });
+  return {
+    pid: child.pid,
+    exitPromise,
+    call: (input) => send("call", input),
+    command: (name, text) => send("command", { name, text }),
+    async crash() {
+      if (!exited) child.kill("SIGKILL");
+      return exitPromise;
+    },
+    async close() {
+      if (!exited) {
+        child.kill("SIGKILL");
+        await exitPromise;
+      }
+    },
+  };
+}
+
+async function waitForStaleCrashJournal(directory) {
+  return until(async () => {
+    const wfDir = path.join(directory, ".pixt", "workflows");
+    const entries = await readdir(wfDir).catch(() => []);
+    const runJson = entries.find((name) => name.endsWith(".json"));
+    if (!runJson) return undefined;
+    const journal = JSON.parse(await readFile(path.join(wfDir, runJson), "utf8"));
+    return journal.attempts?.[0]?.intentAt ? { id: journal.id, journal } : undefined;
+  });
+}
+
+async function raceTakeoverForDecision(id, c2, c3) {
+  const race = await Promise.all([c2.call(continueRequest(id)), c3.call(continueRequest(id))]);
+  expect(race.some((r) => r.details.error?.code === "human_decision_required")).toBe(true);
+  for (const r of race) {
+    expect(r.details.ok).toBe(false);
+    expect(["human_decision_required", "lease_conflict"]).toContain(r.details.error?.code);
+  }
+}
+
+test("real controller crashes at intent-before-dispatch, dispatch-before-observation, and observation-before-durable-write recover safely across stale leases and competing controllers", {
+  timeout: 60000,
+}, async () => {
+  // 1. Crash at intent-before-dispatch: intent durable, 0 provider requests, stale lease left on disk.
+  {
+    const f = await fixture({
+      routes: { stepA: { content: "RESULT_A" }, stepB: { content: "RESULT_B" } },
+    });
+    const controllers = [];
+    try {
+      await writeSavedDefinition(
+        f.directory,
+        savedDefinition({
+          steps: [
+            step("a", "[route:stepA] step a"),
+            step("b", "[route:stepB] step b", { dependsOn: ["a"], resultRefs: [{ stepId: "a" }] }),
+          ],
+        }),
+      );
+      const c1 = await spawnController(f.directory, f.agentDir, {
+        sessionId: "c1-intent",
+        crashWindow: "intent-before-dispatch",
+      });
+      controllers.push(c1);
+      const launched = await c1.call({
+        version: 1,
+        action: "launch",
+        params: { scope: "project", source: { kind: "saved", name: "only", inputs: {} } },
+      });
+      expect(launched.details.ok).toBe(true);
+      await c1.exitPromise;
+      expect(f.requests()).toBe(0);
+      const found = await waitForStaleCrashJournal(f.directory);
+      expect(found.journal.state).toBe("active");
+      expect(found.journal.attempts[0]).toMatchObject({ state: "running", generation: 1 });
+      expect(
+        await readFile(path.join(f.directory, ".pixt", "workflows", `${found.id}.lease.1`), "utf8"),
+      ).toBe(String(c1.pid));
+
+      const c2 = await spawnController(f.directory, f.agentDir, { sessionId: "c2-restart" });
+      const c3 = await spawnController(f.directory, f.agentDir, { sessionId: "c3-competing" });
+      controllers.push(c2, c3);
+      await raceTakeoverForDecision(found.id, c2, c3);
+      expect(f.requests()).toBe(0);
+
+      const retried = await c2.command(
+        "workflow",
+        JSON.stringify({
+          version: 1,
+          action: "recover",
+          params: {
+            id: found.id,
+            stepId: "a",
+            attemptId: found.journal.attempts[0].id,
+            decision: "retry",
+            acknowledgeDuplicateEffects: true,
+          },
+        }),
+      );
+      expect(retried.ok).toBe(true);
+      const releaseA = f.gate("stepA");
+      const activeRace = await Promise.all([
+        c2.call(continueRequest(found.id)),
+        c3.call(continueRequest(found.id)),
+      ]);
+      expect(activeRace.filter((r) => r.details.ok)).toHaveLength(1);
+      expect(activeRace.filter((r) => r.details.error?.code === "lease_conflict")).toHaveLength(1);
+      const winner = activeRace[0].details.ok ? c2 : c3;
+      await until(() => f.requests() === 1);
+      releaseA();
+      const settled = await settledStatus(winner, found.id);
+      expect(settled.state).toBe("completed");
+      expect(f.requests()).toBe(2);
+    } finally {
+      await Promise.all(controllers.map((c) => c.close()));
+      await f.close();
+    }
+  }
+
+  // 2. Crash at dispatch-before-observation: real Pi RPC child in flight, controller SIGKILLed.
+  {
+    const f = await fixture({
+      routes: { slow: { content: "SLOW_OK" }, stepB: { content: "FINAL_OK" } },
+    });
+    const controllers = [];
+    let releaseSlow;
+    let releaseB;
+    try {
+      await writeSavedDefinition(
+        f.directory,
+        savedDefinition({
+          steps: [
+            step("a", "[route:slow] first"),
+            step("b", "[route:stepB] second", { dependsOn: ["a"], resultRefs: [{ stepId: "a" }] }),
+          ],
+        }),
+      );
+      releaseSlow = f.gate("slow");
+      const c1 = await spawnController(f.directory, f.agentDir, { sessionId: "c1-dispatch" });
+      controllers.push(c1);
+      const launched = await c1.call({
+        version: 1,
+        action: "launch",
+        params: { scope: "project", source: { kind: "saved", name: "only", inputs: {} } },
+      });
+      expect(launched.details.ok).toBe(true);
+      const { id } = launched.details.result;
+      await until(() => f.requests() === 1);
+      await c1.crash();
+      releaseSlow();
+
+      const c2 = await spawnController(f.directory, f.agentDir, { sessionId: "c2-restart" });
+      const c3 = await spawnController(f.directory, f.agentDir, { sessionId: "c3-competing" });
+      controllers.push(c2, c3);
+      await raceTakeoverForDecision(id, c2, c3);
+      expect(f.requests()).toBe(1);
+
+      const afterTakeover = JSON.parse(
+        await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
+      );
+      const attested = await c2.command(
+        "workflow",
+        JSON.stringify({
+          version: 1,
+          action: "recover",
+          params: {
+            id,
+            stepId: "a",
+            attemptId: afterTakeover.attempts[0].id,
+            decision: "attest",
+            actor: "alice",
+            evidence: "verified dispatched child outcome",
+            result: "ATTESTED_A",
+          },
+        }),
+      );
+      expect(attested.ok).toBe(true);
+      releaseB = f.gate("stepB");
+      const resumeRace = await Promise.all([
+        c2.call(continueRequest(id)),
+        c3.call(continueRequest(id)),
+      ]);
+      expect(resumeRace.filter((r) => r.details.ok)).toHaveLength(1);
+      expect(resumeRace.filter((r) => r.details.error?.code === "lease_conflict")).toHaveLength(1);
+      const winner = resumeRace[0].details.ok ? c2 : c3;
+      await until(() => f.requests() === 2);
+      releaseB();
+      const settled = await settledStatus(winner, id);
+      expect(settled.state).toBe("completed");
+      expect(f.requests()).toBe(2);
+    } finally {
+      releaseSlow?.();
+      releaseB?.();
+      await Promise.all(controllers.map((c) => c.close()));
+      await f.close();
+    }
+  }
+
+  // 3. Crash at observation-before-durable-write: observation received from Pi, SIGKILL before journal rename.
+  {
+    const f = await fixture({
+      routes: { stepA: { content: "OBS_A" }, stepB: { content: "OBS_B" } },
+    });
+    const controllers = [];
+    try {
+      await writeSavedDefinition(
+        f.directory,
+        savedDefinition({
+          steps: [
+            step("a", "[route:stepA] first"),
+            step("b", "[route:stepB] second", { dependsOn: ["a"], resultRefs: [{ stepId: "a" }] }),
+          ],
+        }),
+      );
+      const c1 = await spawnController(f.directory, f.agentDir, {
+        sessionId: "c1-obs",
+        crashWindow: "observation-before-durable-write",
+      });
+      controllers.push(c1);
+      const launched = await c1.call({
+        version: 1,
+        action: "launch",
+        params: { scope: "project", source: { kind: "saved", name: "only", inputs: {} } },
+      });
+      expect(launched.details.ok).toBe(true);
+      const { id } = launched.details.result;
+      await c1.exitPromise;
+      expect(f.requests()).toBe(1);
+      const onDisk = JSON.parse(
+        await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
+      );
+      expect(onDisk.state).toBe("active");
+      expect(onDisk.attempts[0]).toMatchObject({ state: "running", generation: 1 });
+      expect(onDisk.attempts[0].observation).toBeUndefined();
+
+      const c2 = await spawnController(f.directory, f.agentDir, { sessionId: "c2-restart" });
+      const c3 = await spawnController(f.directory, f.agentDir, { sessionId: "c3-competing" });
+      controllers.push(c2, c3);
+      await raceTakeoverForDecision(id, c2, c3);
+      expect(f.requests()).toBe(1);
+      const afterTakeover = JSON.parse(
+        await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.json`), "utf8"),
+      );
+      expect(afterTakeover.attempts[0].generation).toBeGreaterThanOrEqual(2);
+      expect(afterTakeover.attempts[0].state).toBe("uncertain");
+    } finally {
+      await Promise.all(controllers.map((c) => c.close()));
+      await f.close();
+    }
   }
 });

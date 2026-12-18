@@ -72,10 +72,17 @@ const CORE_EVIDENCE_SUITES = [
 ];
 
 function parseArgs(argv) {
-  const options = { writeDoc: false, checkDoc: false, outMd: undefined, outJson: undefined };
+  const options = {
+    prepare: false,
+    writeDoc: false,
+    checkDoc: false,
+    outMd: undefined,
+    outJson: undefined,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--write-doc") options.writeDoc = true;
+    if (arg === "--prepare") options.prepare = true;
+    else if (arg === "--write-doc") options.writeDoc = true;
     else if (arg === "--check-doc") options.checkDoc = true;
     else if (arg === "--out-md") options.outMd = argv[++i];
     else if (arg === "--out-json") options.outJson = argv[++i];
@@ -149,17 +156,23 @@ export function evaluateVitestResults(vitestJson, vitestExit = 0, packageRoot = 
   const suites = CORE_EVIDENCE_SUITES.map(([file, description]) => {
     const counts = byFile.get(file) ?? { passed: 0, failed: 0, skipped: 0 };
     const missing = !byFile.has(file);
+    const empty = !missing && counts.passed === 0 && counts.failed === 0 && counts.skipped === 0;
     if (missing) {
       skippedOrFailed.push({ file, name: "Missing core proof suite", status: "missing" });
+    } else if (empty) {
+      skippedOrFailed.push({ file, name: "Core proof suite executed 0 tests", status: "empty" });
     }
     return {
       file,
       description,
       passed: counts.passed,
-      failed: missing ? 1 : counts.failed,
+      failed: missing || empty ? 1 : counts.failed,
       skipped: counts.skipped,
     };
   });
+  if (vitestJson.reportError) {
+    skippedOrFailed.push({ file: "vitest", name: vitestJson.reportError, status: "failed" });
+  }
 
   const passedTests = suites.reduce((sum, s) => sum + s.passed, 0);
   const failedTests = suites.reduce((sum, s) => sum + s.failed, 0);
@@ -169,6 +182,7 @@ export function evaluateVitestResults(vitestJson, vitestExit = 0, packageRoot = 
     vitestJson.success === true &&
     failedTests === 0 &&
     skippedTests === 0 &&
+    suites.every((suite) => suite.passed > 0) &&
     (vitestJson.numPendingTests ?? 0) === 0 &&
     (vitestJson.numTodoTests ?? 0) === 0 &&
     skippedOrFailed.length === 0;
@@ -265,6 +279,21 @@ export async function writeReleaseOutputs(summary, options, reportDocPath = defa
   return true;
 }
 
+async function readVitestReport(jsonOut, vitestExit) {
+  try {
+    return JSON.parse(await readFile(jsonOut, "utf8"));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return {
+      success: false,
+      numPendingTests: 0,
+      numTodoTests: 0,
+      testResults: [],
+      reportError: `Vitest exited ${vitestExit} without a readable JSON report (${detail})`,
+    };
+  }
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const workDir = await mkdtemp(path.join(tmpdir(), "pixt-release-gate-"));
@@ -279,20 +308,6 @@ async function main() {
         "utf8",
       ),
     );
-    const { VERIFIED_REFERENCE_CHANNELS } = await import(
-      path.join(packageDir, "dist", "index.mjs")
-    );
-
-    const vitestExit = await runCommand(
-      "pnpm",
-      ["exec", "vitest", "run", "--reporter=default", "--reporter=json", "--outputFile", jsonOut],
-      packageDir,
-    );
-    const vitestJson = JSON.parse(await readFile(jsonOut, "utf8"));
-    const evaluation = evaluateVitestResults(vitestJson, vitestExit, packageDir);
-    const { releaseAllowed, suites, skippedOrFailed, totals } = evaluation;
-    const { passedTests, failedTests, skippedTests } = totals;
-
     const lockVersions = parseLockfileVersions(lockfile, [
       "@earendil-works/pi-coding-agent",
       "@gotgenes/pi-subagents",
@@ -310,6 +325,47 @@ async function main() {
       "@gotgenes/pi-subagents",
       subagentsPkg.devDependencies["@gotgenes/pi-subagents"],
     );
+
+    let preflightFailure;
+    if (options.prepare) {
+      const prepareExit = await runCommand("pnpm", ["run", "gate:prepare"], repoRoot);
+      if (prepareExit !== 0) {
+        preflightFailure = `Pre-gate checks (pnpm run gate:prepare) exited ${prepareExit}`;
+      }
+    }
+
+    let verifiedReferenceChannels = [];
+    let vitestExit = 1;
+    let vitestJson;
+    if (!preflightFailure) {
+      try {
+        const built = await import(path.join(packageDir, "dist", "index.mjs"));
+        verifiedReferenceChannels = [...built.VERIFIED_REFERENCE_CHANNELS];
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        preflightFailure = `Built extension import failed (${detail})`;
+      }
+    }
+    if (preflightFailure) {
+      vitestJson = {
+        success: false,
+        numPendingTests: 0,
+        numTodoTests: 0,
+        testResults: [],
+        reportError: preflightFailure,
+      };
+    } else {
+      vitestExit = await runCommand(
+        "pnpm",
+        ["exec", "vitest", "run", "--reporter=default", "--reporter=json", "--outputFile", jsonOut],
+        packageDir,
+      );
+      vitestJson = await readVitestReport(jsonOut, vitestExit);
+    }
+
+    const evaluation = evaluateVitestResults(vitestJson, vitestExit, packageDir);
+    const { releaseAllowed, suites, skippedOrFailed, totals } = evaluation;
+    const { passedTests, failedTests, skippedTests } = totals;
 
     const summary = {
       packageName: subagentsPkg.name,
@@ -331,7 +387,7 @@ async function main() {
       suites,
       skippedOrFailed,
       omittedOptionalParity: {
-        verifiedReferenceChannels: [...VERIFIED_REFERENCE_CHANNELS],
+        verifiedReferenceChannels,
         comparisonCaveats: refFixture.comparisonCaveats ?? [],
       },
     };
