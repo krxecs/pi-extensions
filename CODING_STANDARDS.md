@@ -6,6 +6,7 @@ Mechanical rules live in `biome.json` and the repo gates (`pnpm lint:ci`, `pnpm 
 
 - Test harnesses are per file. Each `*.test.mjs` owns its host and fixture helpers; extract into a shared module (like `packages/subagents/test/saved-definitions.mjs`) only when a third consumer appears. Two similar harnesses cost less than one shared abstraction with branches.
 - Import exported test fixtures rather than re-reading or hand-crafting the JSON they produce.
+- Acceptance criteria that mandate crash windows, controller restarts, or interactive Pi routing require real spawned child/host processes; seeded journals and fake hosts supplement rather than replace them.
 
 ## Code
 

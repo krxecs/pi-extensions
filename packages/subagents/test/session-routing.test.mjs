@@ -44,13 +44,18 @@ async function until(fn, { attempts = 400, interval = 25 } = {}) {
  * Fixture provider: planning children are told apart by the planner prompt; coding
  * children return one configured response.
  */
-async function fixture({ plannerContent = PLAN_CONTENT, destroyCoding = false } = {}) {
+async function fixture({
+  plannerContent = PLAN_CONTENT,
+  destroyCoding = false,
+  codingDelayMs = 0,
+} = {}) {
   return createProviderFixture({
     prefix: "session-routing-",
     isPlannerBody: (body) => body.includes(PLANNER_MARK),
     plannerContent: (body) => (body.includes("TWO_STEP_PLAN") ? TWO_STEP_CONTENT : plannerContent),
     codingContent: (body) => (body.includes("TWO_STEP_PLAN") ? '{"ok":true}' : "BACKGROUND_OK"),
     destroyCoding,
+    codingDelayMs,
   });
 }
 
@@ -66,12 +71,13 @@ const profileFor = (fixtureDirectory) => ({
  */
 function host(
   fixtureDirectory,
-  { selectAnswers = [], selectThrows = false, compactingChecks = 0 } = {},
+  { selectAnswers = [], selectThrows = false, compactingChecks = 0, onSendUserMessage } = {},
 ) {
   const profiles = {
     coding: profileFor(fixtureDirectory),
     planner: profileFor(fixtureDirectory),
   };
+  const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
   const notifications = [];
@@ -82,9 +88,12 @@ function host(
   const answers = [...selectAnswers];
   let deferredSelect = null;
   let idleCalls = 0;
+  let sessionId = "parent-1";
   const compacting = () => idleCalls <= compactingChecks;
   createSubagentsExtension({ profiles, plannerProfile: "planner", abortGraceMs: 300 })({
-    registerTool() {},
+    registerTool(tool) {
+      tools.set(tool.name, tool);
+    },
     registerCommand(name, command) {
       commands.set(name, command);
     },
@@ -101,6 +110,7 @@ function host(
       if (compacting()) return;
       userMessages.push(content);
       sendOptions.push(options);
+      onSendUserMessage?.(content, options);
     },
   });
   const ui = {
@@ -123,7 +133,7 @@ function host(
     },
     hasPendingMessages: () => false,
     isProjectTrusted: () => true,
-    sessionManager: { getSessionId: () => "parent-1" },
+    sessionManager: { getSessionId: () => sessionId },
     ui,
   });
   return {
@@ -144,11 +154,15 @@ function host(
       deferredSelect?.resolve(answer);
       deferredSelect = null;
     },
-    async sessionStart() {
+    async sessionStart(nextSessionId = sessionId) {
+      sessionId = nextSessionId;
       await handlers.get("session_start")({}, context());
     },
     async command(name, text) {
       await commands.get(name).handler(text, context());
+    },
+    async call(name, input) {
+      return tools.get(name).execute("call", input, undefined, undefined, context());
     },
     /** Deliver one input event through the registered handler; returns its result. */
     async input(text, event = {}) {
@@ -824,6 +838,84 @@ test("choosing normal Pi after a post-dispatch failure resubmits the original ex
     await until(async () => (h.userMessages.length === 1 ? true : undefined));
     expect(h.userMessages).toEqual([SUBSTANTIVE]);
     expect(f.codingRequests()).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("watchRun does not offer normal Pi or inject old prompts after switching sessions", {
+  timeout: 20_000,
+}, async () => {
+  const f = await fixture({ destroyCoding: true, codingDelayMs: 250 });
+  try {
+    const h = host(f.directory, { selectAnswers: ["Approve workflow", "Use normal Pi"] });
+    await h.sessionStart("parent-1");
+    await h.command("ultracode", "on");
+    expect(await h.input(SUBSTANTIVE)).toEqual({ action: "handled" });
+    await until(async () =>
+      h.notifications.some((n) => n.message.includes('"action":"launch"')) ? true : undefined,
+    );
+    // Switch to a brand-new session before the coding child settles as interrupted.
+    await h.sessionStart("parent-2");
+    await sleep(600);
+    expect(h.selects).toHaveLength(1);
+    expect(h.userMessages).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("sendNormalPi recognizes own resubmission across async earlier input hooks without leaking preflight count", {
+  timeout: 20_000,
+}, async () => {
+  const f = await fixture();
+  try {
+    let h;
+    h = host(f.directory, {
+      onSendUserMessage(content) {
+        // Simulate an async earlier extension input hook delaying delivery after sendUserMessage returns.
+        setTimeout(() => {
+          void h.input(content, { source: "extension" });
+        }, 40);
+      },
+    });
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+    await h.command("ultracode", "skip first skipped request");
+    await sleep(300);
+    const secondStart = Date.now();
+    await h.command("ultracode", "skip second skipped request");
+    // If the first async extension input leaked a foreignPreflights count, the second skip
+    // would have stalled for the >2,000ms leak-reset window before sending.
+    expect(Date.now() - secondStart).toBeLessThan(800);
+    expect(h.userMessages).toEqual(["first skipped request", "second skipped request"]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("explicitly stopping a session-triggered workflow does not report an error or offer normal Pi", {
+  timeout: 20_000,
+}, async () => {
+  const f = await fixture({ codingDelayMs: 800 });
+  try {
+    const h = host(f.directory, { selectAnswers: ["Approve workflow", "Use normal Pi"] });
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+    expect(await h.input(SUBSTANTIVE)).toEqual({ action: "handled" });
+    const launchNote = await until(async () =>
+      h.notifications.find((n) => n.message.includes('"action":"launch"')),
+    );
+    const runId = JSON.parse(launchNote.message).result.id;
+    await h.call("workflow", { version: 1, action: "stop", params: { id: runId } });
+    const stoppedNote = await until(async () =>
+      h.notifications.find((n) => n.message.includes('"state":"stopped"')),
+    );
+    expect(stoppedNote.severity).toBe("info");
+    expect(stoppedNote.message).toContain("The workflow was stopped");
+    await sleep(200);
+    expect(h.selects).toHaveLength(1);
+    expect(h.userMessages).toEqual([]);
   } finally {
     await f.close();
   }
