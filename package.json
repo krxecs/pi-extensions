@@ -25,6 +25,7 @@
     }
   },
   "scripts": {
+    "prepare": "node scripts/install-hooks.mjs",
     "setup": "node scripts/setup.mjs",
     "build": "pnpm -r --filter \"./packages/*\" run build",
     "typecheck": "pnpm -r --filter \"./packages/*\" run typecheck",
@@ -38,6 +39,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.4",
+    "lefthook": "^2.3.3",
     "typescript": "^7.0.2"
   }
 }

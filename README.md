@@ -12,6 +12,7 @@ pi-extensions/
 ├── pnpm-workspace.yaml     # globs packages/*
 ├── tsconfig.base.json      # shared strict TS config
 ├── biome.json              # lint + format
+├── lefthook.yml            # git pre-commit + pre-push hooks
 ├── .changeset/             # changesets versioning
 ├── scripts/setup.mjs       # registers extensions in ~/.pi/agent/settings.json
 └── packages/
@@ -44,7 +45,7 @@ library entry point, but Pi does not require it.
 ## Common commands
 
 ```bash
-pnpm install        # install workspace deps
+pnpm install        # install workspace deps and git hooks
 pnpm setup          # register extensions in Pi's global settings
 pnpm build          # tsdown build each package
 pnpm typecheck      # tsc --noEmit across packages

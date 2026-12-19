@@ -4,6 +4,7 @@ allowBuilds:
   '@biomejs/biome': true
   '@google/genai': false
   esbuild: true
+  lefthook: false
   node: true
   node-pty: true
   protobufjs: false
