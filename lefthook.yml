@@ -13,4 +13,4 @@ pre-push:
     - name: todo-test
       run: pnpm --filter @pixt/todo test
     - name: subagents-release-gate
-      run: pnpm --filter @pixt/subagents release:gate
+      run: pnpm --filter @pixt/subagents exec node scripts/release-gate.mjs --check-doc

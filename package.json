@@ -33,7 +33,7 @@
     "lint": "biome check .",
     "lint:ci": "biome ci",
     "format": "biome format --write .",
-    "gate:prepare": "pnpm lint:ci && pnpm typecheck && pnpm build && pnpm --filter @pixt/todo test && pnpm --filter @pixt/subagents exec tsc -p test/tsconfig.json",
+    "gate:prepare": "pnpm lint:ci && pnpm -r --filter \"./packages/*\" exec tsc --noEmit && pnpm build && pnpm --filter @pixt/todo exec node test-todo.mjs && pnpm --filter @pixt/subagents exec tsc -p test/tsconfig.json",
     "release:gate": "node packages/subagents/scripts/release-gate.mjs --prepare --check-doc",
     "release": "pnpm build && pnpm publish -r --provenance --report-summary"
   },
