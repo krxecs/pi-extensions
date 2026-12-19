@@ -1,0 +1,16 @@
+pre-commit:
+  jobs:
+    - name: biome-check
+      run: pnpm exec biome check --files-ignore-unknown=true --no-errors-on-unmatched {staged_files}
+
+pre-push:
+  parallel: false
+  jobs:
+    - name: lint
+      run: pnpm lint:ci
+    - name: typecheck
+      run: pnpm typecheck
+    - name: todo-test
+      run: pnpm --filter @pixt/todo test
+    - name: subagents-release-gate
+      run: pnpm --filter @pixt/subagents release:gate

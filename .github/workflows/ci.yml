@@ -31,11 +31,20 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check formatting and lint
-        run: pnpm lint:ci
+      - name: Run release gate and generate release report
+        run: >-
+          node packages/subagents/scripts/release-gate.mjs
+          --prepare
+          --check-doc
+          --out-md "${{ runner.temp }}/release-report.md"
+          --out-json "${{ runner.temp }}/release-report.json"
 
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Build packages
-        run: pnpm build
+      - name: Upload release verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-report
+          path: |
+            ${{ runner.temp }}/release-report.md
+            ${{ runner.temp }}/release-report.json
+          if-no-files-found: warn

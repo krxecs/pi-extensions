@@ -25,16 +25,21 @@
     }
   },
   "scripts": {
+    "prepare": "node scripts/install-hooks.mjs",
     "setup": "node scripts/setup.mjs",
     "build": "pnpm -r --filter \"./packages/*\" run build",
     "typecheck": "pnpm -r --filter \"./packages/*\" run typecheck",
+    "test": "pnpm -r --filter \"./packages/*\" run test",
     "lint": "biome check .",
     "lint:ci": "biome ci",
     "format": "biome format --write .",
+    "gate:prepare": "pnpm lint:ci && pnpm typecheck && pnpm build && pnpm --filter @pixt/todo test && pnpm --filter @pixt/subagents exec tsc -p test/tsconfig.json",
+    "release:gate": "node packages/subagents/scripts/release-gate.mjs --prepare --check-doc",
     "release": "pnpm build && pnpm publish -r --provenance --report-summary"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.4",
+    "lefthook": "^2.3.3",
     "typescript": "^7.0.2"
   }
 }
