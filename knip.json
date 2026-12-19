@@ -1,0 +1,8 @@
+{
+  "workspaces": {
+    ".": {},
+    "packages/subagents": {
+      "entry": ["test/**/*.test.mjs", "test/session-host.mjs", "test/import-contract.mts"]
+    }
+  }
+}
