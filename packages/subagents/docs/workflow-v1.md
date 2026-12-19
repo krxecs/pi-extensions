@@ -52,3 +52,23 @@ Known gaps recorded here so they are not rediscovered:
 
 - Pi 1.7.0 accepts child tool policies through `--tools` and `--exclude-tools`. Workflow children disable extensions and MCP and reject explicit extension paths in planner/workflow profile arguments, so this implementation validates against the built-in tool inventory, freezes the resolved default tool allowlist, applies the policy at dispatch, and revalidates on takeover. Custom extension/MCP tool inventories are not available. Tool selection is not an OS sandbox; profiles are not sandboxes.
 - User-scope storage resolves through `getAgentDir()`, which reads `PI_CODING_AGENT_DIR` from the parent process env **at call time**. Tests must set it on `process.env` (with save/restore), not only in the child profile env.
+
+### File-backed profile identity
+
+When a workflow step uses a file-backed profile (discovered from `<cwd>/.pi/prompts/<name>.md` in trusted project scope or `$PI_CODING_AGENT_DIR/prompts/<name>.md` in project or user scope), its `effectiveSettings` record pins an additive `profileIdentity` field:
+
+```json
+{
+  "kind": "file",
+  "name": "review",
+  "source": "project",
+  "path": "/canonical/path/to/.pi/prompts/review.md",
+  "sha256": "<hex sha256 of raw file bytes>"
+}
+```
+
+Workflow continuation and the pre-dispatch fence revalidate `profileIdentity` and its authorization (project trust, scope eligibility, no host shadowing, same source, same canonical path, and same SHA-256 of raw bytes) rather than persisting Markdown instruction bodies in the journal or resolving profile names again without verification:
+
+- **No copied bodies:** Storing full Markdown bodies inside every run's durable metadata would duplicate user-owned instructions across run journals and retain stale copies after edits or revocations.
+- **No silent substitution:** Re-resolving profile names without verification would let an edited file, a deleted project profile falling back to a global profile, a newly added shadowing profile, or a lost-trust project change what a continuing workflow executes under the same name.
+- **Fail closed before dispatch:** If the pinned file changed, disappeared, was shadowed, or lost authorization, dispatch and continuation fail with `unauthorized` before starting any affected child. Host-configured profile steps omit `profileIdentity` and stay strictly host-resolved.

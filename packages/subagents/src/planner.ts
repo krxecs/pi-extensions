@@ -11,6 +11,7 @@ import {
 } from "./definitions.js";
 import { isObjectLike } from "./object.js";
 import { hasExplicitExtensionArgument, hasPiArgumentErrors } from "./pi-args.js";
+import { type ProfileDiagnostic, profileDiagnosticFailure } from "./profiles.js";
 import { RunFailure } from "./service.js";
 import { defaultCliPath, type Profile, runChild } from "./transport.js";
 
@@ -86,6 +87,7 @@ export async function planWithPlanner(
   maxSteps: number,
   signal: AbortSignal,
   images?: ImageContent[],
+  profileDiagnostics?: ReadonlyMap<string, ProfileDiagnostic>,
 ): Promise<PlanSteps> {
   const plannerArgs = plannerArgsWithNoTools(planner.profile.args);
   if (plannerArgs === undefined)
@@ -142,10 +144,18 @@ export async function planWithPlanner(
     );
   let steps: PlanSteps;
   try {
-    steps = validatePlan(parsed.steps, profiles, maxSteps);
+    steps = validatePlan(parsed.steps, profiles, maxSteps, (name) => {
+      const diagnostic = profileDiagnostics?.get(name);
+      return diagnostic
+        ? profileDiagnosticFailure(diagnostic)
+        : new RunFailure("invalid_request", `Unavailable workflow profile: ${name}`);
+    });
   } catch (cause) {
     throw cause instanceof RunFailure
-      ? attemptFailure("invalid_plan", cause.message, { code: cause.code })
+      ? attemptFailure("invalid_plan", cause.message, {
+          code: cause.code,
+          ...(cause.details ?? {}),
+        })
       : attemptFailure("invalid_plan", "Planner plan is invalid");
   }
   // Generated workspaces use the same containment rules as saved steps; a violation here is

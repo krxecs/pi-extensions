@@ -214,7 +214,7 @@ export type Reply =
     }[Method]
   | { version: 1; requestId: string; method: string; ok: false; error: RunError };
 
-export function capabilities(config: Config) {
+export function capabilities(config: Pick<Config, "profiles">) {
   return {
     profiles: Object.fromEntries(
       Object.keys(config.profiles).map((name) => [

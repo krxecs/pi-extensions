@@ -1,5 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -68,6 +70,8 @@ export type Profile = {
   env?: NodeJS.ProcessEnv;
   cliPath?: string;
   allowConfirm?: boolean;
+  /** Literal text appended to the child's system prompt via a private temporary file. */
+  appendSystemPrompt?: string;
 };
 export type ChildControl = {
   steer(message: string): Promise<boolean>;
@@ -119,6 +123,25 @@ export async function runChild(
   // Pi echoes the submitted user blocks in RPC events; budget their validated bytes too.
   const imageBytes = images ? Buffer.byteLength(JSON.stringify(images)) : 0;
   const maxRecordBytes = Math.max(maxRecord, maxResultBytes + 64 * 1024) + imageBytes;
+  let promptTempDir: string | undefined;
+  const appendArgs: string[] = [];
+  if (profile.appendSystemPrompt !== undefined && profile.appendSystemPrompt.length > 0) {
+    try {
+      promptTempDir = await mkdtemp(join(tmpdir(), "pixt-prompt-"));
+      const promptFile = join(promptTempDir, "system-prompt.md");
+      await writeFile(promptFile, profile.appendSystemPrompt, { encoding: "utf8", mode: 0o600 });
+      appendArgs.push("--append-system-prompt", promptFile);
+    } catch (error) {
+      if (promptTempDir) await rm(promptTempDir, { recursive: true, force: true }).catch(() => {});
+      return { kind: "observed", error: { code: "startup_failed", message: String(error) } };
+    }
+  }
+  const cleanupPromptTemp = async () => {
+    if (!promptTempDir) return;
+    const dir = promptTempDir;
+    promptTempDir = undefined;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  };
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(
@@ -134,6 +157,7 @@ export async function runChild(
         "--no-prompt-templates",
         "--no-themes",
         "--no-context-files",
+        ...appendArgs,
         ...(profile.args ?? []),
       ],
       {
@@ -143,6 +167,7 @@ export async function runChild(
       },
     );
   } catch (error) {
+    await cleanupPromptTemp();
     return { kind: "observed", error: { code: "startup_failed", message: String(error) } };
   }
   let dispatched = false;
@@ -523,5 +548,6 @@ export async function runChild(
     child.stderr.destroy();
     child.stdin.destroy();
   }
+  await cleanupPromptTemp();
   return outcome;
 }

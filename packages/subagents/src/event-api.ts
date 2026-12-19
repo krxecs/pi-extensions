@@ -12,15 +12,9 @@ import {
   validateJsonPayload,
   validateSpawn,
 } from "./contract.js";
-import { type Config, RunFailure, type RunService } from "./service.js";
+import { RunFailure, type RunService } from "./service.js";
 
-function dispatch(
-  service: RunService,
-  config: Config,
-  session: string,
-  method: Method,
-  params: unknown,
-) {
+function dispatch(service: RunService, session: string, method: Method, params: unknown) {
   switch (method) {
     case "ping":
       checked(methodParams.ping, params);
@@ -30,7 +24,7 @@ function dispatch(
       } satisfies MethodResults["ping"];
     case "capabilities":
       checked(methodParams.capabilities, params);
-      return capabilities(config);
+      return capabilities({ profiles: service.resolveProfiles().profiles });
     case "spawn": {
       const { profile, prompt } = validateSpawn(params);
       return service.spawn(session, profile, prompt);
@@ -79,7 +73,6 @@ type Parent = { id: string };
 export function subscribeRequests(
   events: ExtensionAPI["events"],
   service: RunService,
-  config: Config,
   parent: () => Parent,
 ) {
   const seen = new Map<string, Set<string>>();
@@ -111,7 +104,7 @@ export function subscribeRequests(
         throw new RunFailure("unsupported_method", "Unknown method");
       if (!active || parent() !== active)
         throw new RunFailure("invalid_state", "No current parent session context");
-      const dispatched = dispatch(service, config, active.id, method as Method, envelope.params);
+      const dispatched = dispatch(service, active.id, method as Method, envelope.params);
       const result = dispatched instanceof Promise ? await dispatched : dispatched;
       if (dispatched instanceof Promise && parent() !== active)
         throw new RunFailure("invalid_state", "Parent session changed");
