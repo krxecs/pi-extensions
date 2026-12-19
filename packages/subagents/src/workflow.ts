@@ -48,6 +48,14 @@ import {
 import { isObjectLike, validateJsonNumbersAndDepth } from "./object.js";
 import { hasExplicitExtensionArgument, hasPiArgumentErrors } from "./pi-args.js";
 import { type PlannerConfig, planWithPlanner } from "./planner.js";
+import {
+  assertFileProfileIdentity,
+  isProfileIdentity,
+  type ProfileIdentity,
+  profileDiagnosticFailure,
+  type ResolvedProfiles,
+  resolveProfiles,
+} from "./profiles.js";
 import { isUnknownRun, MAX_TEXT_LENGTH, RunFailure } from "./service.js";
 import {
   defaultCliPath,
@@ -131,6 +139,8 @@ type WorkflowSettings = {
   timeoutMs: number;
   abortGraceMs: number;
   tools?: ToolPolicy;
+  /** Pinned identity for file-backed profiles; never contains instruction bodies. */
+  profileIdentity?: ProfileIdentity;
 };
 type StepAttempt = {
   id: string;
@@ -216,6 +226,7 @@ type Active = {
   waiters: Set<() => void>;
   resolved: Map<string, ResolvedStep>;
   journal: WorkflowJournal;
+  isProjectTrusted: () => boolean;
   tail: Promise<unknown>;
   done: Promise<void>;
   finished?: boolean;
@@ -701,6 +712,15 @@ async function load(
       throw new RunFailure("result_unavailable", "Workflow journal is invalid");
     if (!journal.attempts.every((attempt) => isAttemptRecord(attempt)))
       throw new RunFailure("result_unavailable", "Workflow journal is invalid");
+    const validProfileIdentity = (settings: WorkflowSettings | undefined) =>
+      settings === undefined ||
+      settings.profileIdentity === undefined ||
+      isProfileIdentity(settings.profileIdentity);
+    if (
+      !validProfileIdentity(journal.effectiveSettings) ||
+      !journal.attempts.every((attempt) => validProfileIdentity(attempt.effectiveSettings))
+    )
+      throw new RunFailure("result_unavailable", "Workflow journal has invalid profile identity");
     if (journal.images !== undefined) {
       try {
         journal.images = snapshotImages(journal.images);
@@ -921,7 +941,19 @@ export class WorkflowService {
     private stepDeadlineMs: number = STEP_DEADLINE_DEFAULT_MS,
     /** Serialized result byte limit; validated by the host before construction. */
     private resultLimitBytes: number = RESULT_LIMIT_DEFAULT_BYTES,
+    /** Opt in to discovering file-backed subagent profiles from Pi prompt directories. */
+    private discoverPromptProfiles = false,
   ) {}
+
+  private resolveEligibleProfiles(ctx: ExtensionContext, scope: Scope): ResolvedProfiles {
+    return resolveProfiles({
+      hostProfiles: this.profiles,
+      discoverPromptProfiles: this.discoverPromptProfiles,
+      cwd: ctx.cwd,
+      projectTrusted: ctx.isProjectTrusted?.() === true,
+      includeProject: scope === "project",
+    });
+  }
 
   /** Largest journal this service's limits can legitimately write. */
   private journalByteLimit(): number {
@@ -1060,14 +1092,30 @@ export class WorkflowService {
         location.scope === "project"
           ? await canonicalProjectRoot(ctx.cwd)
           : await realpath(ctx.cwd);
+      const projectTrusted = ctx.isProjectTrusted?.() === true;
+      const eligibleProfiles = this.resolveEligibleProfiles(ctx, location.scope);
       const resolved = new Map<string, ResolvedStep>();
       for (const step of journal.plan.steps) {
-        const configured = this.profiles[step.profile];
-        if (!configured) throw new RunFailure("invalid_request", "Unavailable workflow profile");
         const frozen =
           journal.effectiveSettings ?? currentAttempt(journal, step.id)?.effectiveSettings;
         if (frozen === undefined)
           throw new RunFailure("result_unavailable", "Workflow run is missing its frozen settings");
+        let configured: Profile | undefined;
+        if (frozen.profileIdentity !== undefined) {
+          configured = assertFileProfileIdentity(
+            frozen.profileIdentity,
+            step.profile,
+            eligibleProfiles,
+            this.profiles,
+            projectTrusted,
+            location.scope,
+          ).profile;
+        } else {
+          configured = Object.hasOwn(this.profiles, step.profile)
+            ? this.profiles[step.profile]
+            : undefined;
+          if (!configured) throw new RunFailure("invalid_request", "Unavailable workflow profile");
+        }
         let frozenRealpath: string;
         try {
           frozenRealpath = await realpath(frozen.cwd);
@@ -1110,6 +1158,7 @@ export class WorkflowService {
       const active: Active = {
         lease,
         journal,
+        isProjectTrusted: () => ctx.isProjectTrusted?.() === true,
         controllers: new Map(journal.plan.steps.map((step) => [step.id, new AbortController()])),
         drivers: new Map(),
         committed: 0,
@@ -1264,13 +1313,14 @@ export class WorkflowService {
     const inputs = source.inputs;
     if (Buffer.byteLength(JSON.stringify(inputs)) > MAX_INPUT_BYTES)
       throw new RunFailure("invalid_request", "Workflow inputs exceed the size limit");
+    const eligibleProfiles = this.resolveEligibleProfiles(ctx, scope);
     const planInstructions = (instructions: string) => {
       if (planningAccess === "disabled")
         throw new RunFailure(
           "unsupported_capability",
           "Workflow planning is available only through /ultracode",
         );
-      return this.plan(instructions, inputs, ctx, scope, signal, images);
+      return this.plan(instructions, inputs, ctx, scope, eligibleProfiles, signal, images);
     };
     // Fail fast on the active-run cap before definition lookup or planning work. The check
     // and the reservation are synchronous, so concurrent launches cannot double-book.
@@ -1310,8 +1360,14 @@ export class WorkflowService {
               value,
               source.name,
               candidate.scope,
-              this.profiles,
+              eligibleProfiles.profiles,
               this.maxSteps,
+              (name) => {
+                const diagnostic = eligibleProfiles.diagnostics.get(name);
+                return diagnostic
+                  ? profileDiagnosticFailure(diagnostic)
+                  : new RunFailure("invalid_request", `Unavailable workflow profile: ${name}`);
+              },
             ),
           };
           break;
@@ -1339,8 +1395,19 @@ export class WorkflowService {
         scope === "project" ? await canonicalProjectRoot(ctx.cwd) : await realpath(ctx.cwd);
       const resolved = new Map<string, ResolvedStep>();
       for (const step of steps) {
-        const configured = this.profiles[step.profile];
-        if (!configured) throw new RunFailure("invalid_request", "Unavailable workflow profile");
+        const configured = Object.hasOwn(eligibleProfiles.profiles, step.profile)
+          ? eligibleProfiles.profiles[step.profile]
+          : undefined;
+        if (!configured) {
+          const diagnostic = eligibleProfiles.diagnostics.get(step.profile);
+          if (diagnostic)
+            throw profileDiagnosticFailure(
+              diagnostic,
+              plannerGenerated ? "planner_failed" : "invalid_request",
+            );
+          throw new RunFailure("invalid_request", "Unavailable workflow profile");
+        }
+        const fileProfile = eligibleProfiles.fileProfiles.get(step.profile);
         const profile = {
           ...configured,
           args: [...(configured.args ?? [])],
@@ -1377,6 +1444,7 @@ export class WorkflowService {
             timeoutMs: this.stepDeadlineMs,
             abortGraceMs: this.abortGraceMs,
             ...(effectiveTools !== undefined ? { tools: effectiveTools } : {}),
+            ...(fileProfile !== undefined ? { profileIdentity: fileProfile.identity } : {}),
           },
           cwdRequest,
           base,
@@ -1494,6 +1562,7 @@ export class WorkflowService {
       }
       const active: Active = {
         lease,
+        isProjectTrusted: () => ctx.isProjectTrusted?.() === true,
         controllers: new Map(steps.map((step) => [step.id, new AbortController()])),
         drivers: new Map(),
         committed: 0,
@@ -1519,6 +1588,7 @@ export class WorkflowService {
     inputs: Record<string, unknown>,
     ctx: ExtensionContext,
     scope: Scope,
+    eligibleProfiles: ResolvedProfiles,
     signal?: AbortSignal,
     images?: ImageContent[],
   ): Promise<PlanSteps> {
@@ -1543,13 +1613,14 @@ export class WorkflowService {
         this.planner,
         instructions,
         inputs,
-        this.profiles,
+        eligibleProfiles.profiles,
         base,
         this.abortGraceMs,
         this.resultLimitBytes,
         this.maxSteps,
         controller.signal,
         images,
+        eligibleProfiles.diagnostics,
       );
       // A planner reply that lands after shutdown cannot start a run.
       this.assertNotClosing();
@@ -1651,9 +1722,29 @@ export class WorkflowService {
             resolved.base,
             resolved.profileBase,
           );
-          const currentProfile = Object.hasOwn(this.profiles, step.profile)
-            ? this.profiles[step.profile]
-            : undefined;
+          let currentProfile: Profile | undefined;
+          if (resolved.settings.profileIdentity !== undefined) {
+            const projectTrusted = active.isProjectTrusted();
+            const currentProfiles = resolveProfiles({
+              hostProfiles: this.profiles,
+              discoverPromptProfiles: this.discoverPromptProfiles,
+              cwd: resolved.profileBase,
+              projectTrusted,
+              includeProject: active.journal.scope === "project",
+            });
+            currentProfile = assertFileProfileIdentity(
+              resolved.settings.profileIdentity,
+              step.profile,
+              currentProfiles,
+              this.profiles,
+              projectTrusted,
+              active.journal.scope,
+            ).profile;
+          } else {
+            currentProfile = Object.hasOwn(this.profiles, step.profile)
+              ? this.profiles[step.profile]
+              : undefined;
+          }
           if (currentProfile === undefined || dispatchWorkspace !== resolved.settings.cwd)
             throw new RunFailure(
               "unauthorized",

@@ -5,6 +5,8 @@ Canonical terms for `@pixt/subagents`. Use these names in issues, plans, tests, 
 | Term | Meaning |
 | --- | --- |
 | **Agent profile** | Trusted named Pi spawn configuration used to start a child. Short form: **profile**. It is configuration, not a sandbox. |
+| **File-backed profile** | An agent profile declared in a prompt template that explicitly opts in. An ordinary prompt template does not define a profile. |
+| **Profile identity** | The name, source, and exact contents of a file-backed profile that a workflow resolves at launch. A different version or source under the same name is not the same profile. |
 | **Child** | A Pi coding agent started by the extension through Pi RPC. Use *child* for the process/session; use *subagent* when referring to the extension capability or public API. |
 | **Child record** | Persisted metadata for a child, scoped to its originating parent session. A lost child is restored as interrupted, never silently rerun. Its retention TTL is separate from workflow journal retention. |
 | **Child-record retention TTL** | Expiry period for persisted child records (currently seven days by default); expiry is enforced when records are read or listed as well as when loaded. |

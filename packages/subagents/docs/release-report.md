@@ -14,7 +14,7 @@ Release status: **PASS (release unblocked)**
 
 ## Core proof evidence
 
-Totals: **255 passed**, **0 failed**, **0 skipped** across **17 core suites**.
+Totals: **263 passed**, **0 failed**, **0 skipped** across **18 core suites**.
 
 | Suite | Passed | Failed | Skipped | Coverage |
 | --- | ---: | ---: | ---: | --- |
@@ -34,6 +34,7 @@ Totals: **255 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 | `test/ultracode.test.mjs` | 23 | 0 | 0 | /ultracode command parsing, launches, and planner/runner bounds |
 | `test/session-routing.test.mjs` | 26 | 0 | 0 | Session-local /ultracode routing, consent checkpoint, image preservation, and no fallback |
 | `test/ultracode.pi.integration.test.mjs` | 10 | 0 | 0 | Real Pi 1.7.0 interactive TUI/PTY routing and command integration |
+| `test/file-profiles.test.mjs` | 8 | 0 | 0 | File-backed subagent profiles, precedence, trust, diagnostics, RPC prompt append, and workflow identity pinning |
 | `test/pack-smoke.test.mjs` | 1 | 0 | 0 | Packed @pixt/subagents tarball install, TS/ESM consumer, and real Pi 1.7.0 load |
 
 ## Skipped and failed tests

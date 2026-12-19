@@ -33,6 +33,7 @@ import {
   type Config,
   DEFAULT_DIRECT_RECORD_TTL_MS,
   MAX_TIMEOUT_MS,
+  type ProfileContext,
   RunFailure,
   RunService,
 } from "./service.js";
@@ -257,7 +258,11 @@ const describePreparedLaunch = (prepared: PreparedLaunch): string => {
     "Steps:",
     ...prepared.steps.map((step, index) =>
       [
-        `${index + 1}. ${step.id} (profile: ${step.profile}; depends on: ${step.dependsOn.join(", ") || "none"})`,
+        `${index + 1}. ${step.id} (profile: ${step.profile}${
+          step.settings.profileIdentity !== undefined
+            ? ` [${step.settings.profileIdentity.source} file]`
+            : ""
+        }; depends on: ${step.dependsOn.join(", ") || "none"})`,
         `   ${step.prompt}`,
         `   cwd: ${step.settings.cwd}`,
         `   tools: ${
@@ -280,6 +285,13 @@ const describePreparedLaunch = (prepared: PreparedLaunch): string => {
     "Tool policy is declarative, not a sandbox. Approving starts the workflow in the background.",
   ].join("\n");
 };
+
+function profileContextOf(ctx: ExtensionContext | undefined): ProfileContext {
+  return {
+    cwd: typeof ctx?.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : process.cwd(),
+    projectTrusted: ctx?.isProjectTrusted?.() === true,
+  };
+}
 
 function registerTools(
   pi: ExtensionAPI,
@@ -310,6 +322,7 @@ function registerTools(
               ],
               details: current,
             }),
+          profileContextOf(ctx),
         );
         if (params.foreground === false) return spawned;
         const abort = () => service.abort(parent, spawned.id);
@@ -454,7 +467,22 @@ export function createSubagentsExtension(config: Config) {
     // One shared pool bounds direct calls and workflow steps together; direct callers fail
     // fast while workflow steps wait opportunistically.
     const capacity = new ChildCapacity(childSlots);
-    const service = new RunService(pi, config, capacity);
+    let active: { id: string; ctx: ExtensionContext } | undefined;
+    let unloaded = false;
+    const isCurrentSession = (owner: typeof active): owner is NonNullable<typeof active> =>
+      !unloaded && owner !== undefined && active === owner;
+    // Session routing is in-memory and session-local: every session_start (startup,
+    // /new, /resume, /fork, reload) resets it to off.
+    let sessionMode = false;
+    const parent = () => {
+      try {
+        if (active && active.ctx.sessionManager.getSessionId() === active.id) return active;
+      } catch {
+        // Pi invalidates extension contexts when replacing the session runtime.
+      }
+      throw new RunFailure("invalid_state", "No current parent session context");
+    };
+    const service = new RunService(pi, config, capacity, () => profileContextOf(parent().ctx));
     const workflows = new WorkflowService(
       config.profiles,
       abortGraceMs,
@@ -467,14 +495,8 @@ export function createSubagentsExtension(config: Config) {
       maxSteps,
       stepDeadlineMs,
       resultLimitBytes,
+      config.discoverPromptProfiles ?? false,
     );
-    let active: { id: string; ctx: ExtensionContext } | undefined;
-    let unloaded = false;
-    const isCurrentSession = (owner: typeof active): owner is NonNullable<typeof active> =>
-      !unloaded && owner !== undefined && active === owner;
-    // Session routing is in-memory and session-local: every session_start (startup,
-    // /new, /resume, /fork, reload) resets it to off.
-    let sessionMode = false;
     const session = (ctx: ExtensionContext) => {
       if (unloaded) throw new RunFailure("invalid_state", "Subagent extension is unloaded");
       const manager = ctx.sessionManager;
@@ -489,17 +511,9 @@ export function createSubagentsExtension(config: Config) {
       return id;
     };
     // Tools resolve the parent from their own call context; the request bus and
-    // facade resolve the cached active session (parent below). The two can only
+    // facade resolve the cached active session (parent above). The two can only
     // diverge when a tool executes outside the active session, which Pi does not
     // do: tool calls are dispatched by the session whose runtime issued them.
-    const parent = () => {
-      try {
-        if (active && active.ctx.sessionManager.getSessionId() === active.id) return active;
-      } catch {
-        // Pi invalidates extension contexts when replacing the session runtime.
-      }
-      throw new RunFailure("invalid_state", "No current parent session context");
-    };
     async function workflow(
       input: unknown,
       ctx: ExtensionContext,
@@ -708,7 +722,7 @@ export function createSubagentsExtension(config: Config) {
       );
     };
     const unpublish = publishFacade(service, () => parent().id);
-    const unsubscribe = subscribeRequests(pi.events, service, config, parent);
+    const unsubscribe = subscribeRequests(pi.events, service, parent);
     pi.on("session_start", async (_event, ctx) => {
       active = undefined;
       sessionMode = false;
@@ -833,5 +847,6 @@ export default function subagents(pi: ExtensionAPI): void {
   createSubagentsExtension({
     profiles: { coding: { cwd: process.cwd() } },
     ultracodePlannerProfile: "coding",
+    discoverPromptProfiles: true,
   })(pi);
 }

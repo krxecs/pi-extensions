@@ -184,6 +184,19 @@ const CORE_EVIDENCE_SUITES = [
     ],
   ],
   [
+    "test/file-profiles.test.mjs",
+    "File-backed subagent profiles, precedence, trust, diagnostics, RPC prompt append, and workflow identity pinning",
+    [
+      "custom host without opt-in ignores prompt profiles; installed default discovers them",
+      "precedence, trust, ordinary templates, subdirectories, symlink escape, and dynamic reloads",
+      "invalid winning opted-in profile blocks name with file+field diagnostic without breaking other profiles",
+      "real Pi child receives literal profile body in system prompt, separate task, model, thinking, and tools; slash template unchanged",
+      "workflow scopes enforce eligible names for planner and saved DAGs, deny wins over profile defaults, and journal pins identity without body",
+      "multi-step workflow blocks edited step 2 profile before dispatch and preserves verified step 1",
+      "continuation accepts unchanged profile and refuses edited, deleted, shadowed, and host-shadowed profiles without dispatch",
+    ],
+  ],
+  [
     "test/pack-smoke.test.mjs",
     "Packed @pixt/subagents tarball install, TS/ESM consumer, and real Pi 1.7.0 load",
     [

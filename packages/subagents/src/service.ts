@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ChildCapacity } from "./capacity.js";
 import { isObjectLike } from "./object.js";
+import { profileDiagnosticFailure, type ResolvedProfiles, resolveProfiles } from "./profiles.js";
 import {
   type ChildControl,
   type Outcome,
@@ -85,8 +86,15 @@ export type RunTerminal = RunEventBase & {
   capabilities: { referenceEvents: readonly string[] };
 };
 
+export type ProfileContext = {
+  cwd: string;
+  projectTrusted: boolean;
+};
+
 export type Config = {
   profiles: Record<string, Profile>;
+  /** Opt in to discovering file-backed subagent profiles from Pi prompt directories. */
+  discoverPromptProfiles?: boolean;
   childSlots?: number;
   timeoutMs?: number;
   abortGraceMs?: number;
@@ -190,7 +198,22 @@ export class RunService {
     private config: Config,
     // Shared with workflow steps; direct calls never wait and are rejected at the cap.
     private capacity: ChildCapacity = new ChildCapacity(config.childSlots ?? 4),
+    private resolveProfileContext?: () => ProfileContext,
   ) {}
+  resolveProfiles(ctx?: ProfileContext): ResolvedProfiles {
+    const context = ctx ??
+      this.resolveProfileContext?.() ?? {
+        cwd: process.cwd(),
+        projectTrusted: false,
+      };
+    return resolveProfiles({
+      hostProfiles: this.config.profiles,
+      discoverPromptProfiles: this.config.discoverPromptProfiles,
+      cwd: context.cwd,
+      projectTrusted: context.projectTrusted,
+      includeProject: true,
+    });
+  }
   attachSession(sessionId: string, store: SessionStore) {
     if (!sessionId) return;
     this.stores.set(sessionId, store);
@@ -277,8 +300,12 @@ export class RunService {
   }
   resumeRefusal(sessionId: string, id: string): string {
     const { record } = this.entry(sessionId, id);
-    if (!Object.hasOwn(this.config.profiles, record.profile))
+    const resolved = this.resolveProfiles();
+    if (!Object.hasOwn(resolved.profiles, record.profile)) {
+      const diagnostic = resolved.diagnostics.get(record.profile);
+      if (diagnostic) return profileDiagnosticFailure(diagnostic).message;
       return `Profile '${record.profile}' is not configured`;
+    }
     if (!existsSync(record.locator.cwd)) return "Original workspace is missing";
     if (!record.restoration.eligible) return record.restoration.reason;
     return "Pi RPC session restoration is not supported";
@@ -292,12 +319,23 @@ export class RunService {
     profileName: string,
     prompt: string,
     onUpdate?: (phase: string, text?: string, record?: ChildRecord) => void,
+    profileContext?: ProfileContext,
   ) {
     if (!sessionId) throw new RunFailure("invalid_state", "No active parent session");
-    const profile = Object.hasOwn(this.config.profiles, profileName)
-      ? this.config.profiles[profileName]
+    const resolved = this.resolveProfiles(profileContext);
+    const configured = Object.hasOwn(resolved.profiles, profileName)
+      ? resolved.profiles[profileName]
       : undefined;
-    if (!profile) throw new RunFailure("invalid_request", "Unknown profile");
+    if (!configured) {
+      const diagnostic = resolved.diagnostics.get(profileName);
+      if (diagnostic) throw profileDiagnosticFailure(diagnostic);
+      throw new RunFailure("invalid_request", "Unknown profile");
+    }
+    // Snapshot the profile at spawn time so later file edits cannot affect this child.
+    const profile: Profile = {
+      ...configured,
+      ...(configured.args ? { args: [...configured.args] } : {}),
+    };
     if (!prompt || prompt.length > MAX_TEXT_LENGTH)
       throw new RunFailure("invalid_request", "Invalid prompt");
     if (this.capacity.used >= this.capacity.limit)

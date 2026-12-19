@@ -277,6 +277,7 @@ export function validatePlan(
   steps: unknown,
   profiles: Record<string, unknown>,
   maxSteps: number = MAX_PLAN_STEPS,
+  unavailableProfileError?: (name: string) => RunFailure,
 ): PlanSteps {
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > maxSteps)
     throw invalid(`Workflow plans must contain 1-${maxSteps} steps`);
@@ -286,7 +287,10 @@ export function validatePlan(
     if (ids.has(step.id)) throw invalid(`Workflow step identifiers repeat: ${step.id}`);
     ids.add(step.id);
     if (!Object.hasOwn(profiles, step.profile))
-      throw new RunFailure("invalid_request", `Unavailable workflow profile: ${step.profile}`);
+      throw (
+        unavailableProfileError?.(step.profile) ??
+        new RunFailure("invalid_request", `Unavailable workflow profile: ${step.profile}`)
+      );
   }
   for (const step of validated) {
     for (const dependency of step.dependsOn) {
@@ -363,6 +367,7 @@ export function validateDefinition(
   scope: WorkflowScope,
   profiles: Record<string, unknown>,
   maxSteps: number = MAX_PLAN_STEPS,
+  unavailableProfileError?: (name: string) => RunFailure,
 ): SavedDefinition {
   if (!isObjectLike(value)) throw invalid("Workflow definition must be a JSON object");
   if (value.version !== 1) throw invalid("Workflow definition version must be 1");
@@ -397,7 +402,7 @@ export function validateDefinition(
   if (!isObjectLike(plan)) throw invalid("Definition plan must be an object");
   rejectUnknownFields(plan, PLAN_KEYS, "Definition plan");
   if (plan.version !== 1) throw invalid("Definition plan version must be 1");
-  const steps = validatePlan(plan.steps, profiles, maxSteps);
+  const steps = validatePlan(plan.steps, profiles, maxSteps, unavailableProfileError);
   return {
     version: 1,
     name,

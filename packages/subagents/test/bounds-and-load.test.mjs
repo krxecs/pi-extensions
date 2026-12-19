@@ -724,6 +724,9 @@ test("workflow input (64 KiB), definition file (512 KiB), and results limit (1,0
     expect(exactDefLaunch.details.ok).toBe(true);
     for (const id of [accepted.details.result.id, exactDefLaunch.details.result.id]) {
       await waitForSettled(h, id);
+      // Status observes the persisted terminal state before execute() clears the active-run slot.
+      // Stopping a settled run awaits active.done so the next launch cannot race activeRuns.
+      await h.workflow({ version: 1, action: "stop", params: { id } });
     }
 
     // Results pagination limit boundary: 1,000 accepted, 1,001 rejected.
