@@ -265,7 +265,8 @@ test("/ultracode reports usage for empty input", { timeout: 20_000 }, async () =
         error: { code: "invalid_request", message: "Expected a request to launch" },
       });
       expect(notification.severity).toBe("error");
-      expect(notification.message).toContain("Normal Pi remains an explicit separate choice");
+      expect(notification.message).toContain("No workflow steps started");
+      expect(notification.message).not.toContain("Normal Pi remains");
     }
     expect(f.plannerRequests()).toBe(0);
     expect(f.codingRequests()).toBe(0);
@@ -275,7 +276,7 @@ test("/ultracode reports usage for empty input", { timeout: 20_000 }, async () =
   }
 });
 
-test("/ultracode session-routing forms toggle mode and skip without dispatching workflow steps", {
+test("/ultracode session-routing forms toggle mode without dispatching workflow steps", {
   timeout: 20_000,
 }, async () => {
   const f = await fixture();
@@ -286,8 +287,6 @@ test("/ultracode session-routing forms toggle mode and skip without dispatching 
     expect(h.notifications.at(-1).message).toContain("session mode is on");
     await h.command("ultracode", "off");
     expect(h.notifications.at(-1).message).toContain("session mode is off");
-    await h.command("ultracode", "skip do it");
-    expect(h.userMessages).toEqual(["do it"]);
     expect(f.plannerRequests()).toBe(0);
     expect(f.codingRequests()).toBe(0);
     await expect(realpath(path.join(f.directory, ".pixt", "workflows"))).rejects.toThrow();

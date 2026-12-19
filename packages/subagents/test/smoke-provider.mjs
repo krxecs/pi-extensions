@@ -10,7 +10,9 @@ export async function writeSmokeProvider(agentDir, port) {
           baseUrl: `http://127.0.0.1:${port}/v1`,
           api: "openai-completions",
           apiKey: "test-only",
-          models: [{ id: "smoke-model", contextWindow: 8192, maxTokens: 128 }],
+          models: [
+            { id: "smoke-model", input: ["text", "image"], contextWindow: 8192, maxTokens: 128 },
+          ],
         },
       },
     }),

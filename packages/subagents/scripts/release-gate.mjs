@@ -10,64 +10,185 @@ const repoRoot = path.resolve(packageDir, "..", "..");
 const defaultReportDoc = path.join(packageDir, "docs", "release-report.md");
 
 const CORE_EVIDENCE_SUITES = [
-  ["test/object.test.mjs", "JSON and schema nesting boundary unit proofs"],
+  [
+    "test/object.test.mjs",
+    "JSON and schema nesting boundary unit proofs",
+    [
+      "JSON object nesting accepts the limit and rejects the next level",
+      "schema nesting accepts the limit and rejects the next level",
+    ],
+  ],
   [
     "test/v1-contract-fixtures.test.mjs",
     "Machine-readable v1 snapshot and positive/negative fixtures",
+    [
+      "machine-readable v1 snapshot matches runtime constants, error codes, and reference parity",
+      "supported JSON-schema subset fixture accepts every documented construct and rejects unsupported ones",
+      "direct tool positive and negative v1 fixtures match live tool validation",
+      "parent event bus positive and negative v1 fixtures produce exact replies",
+      "workflow tool/command positive and negative v1 fixtures enforce schema and recovery separation",
+      "output contract schemas in v1-contract.json validate live records, run events, and workflow replies",
+      "release gate blocks on any skipped, failed, or missing core proof",
+    ],
   ],
   [
     "test/direct-contract.test.mjs",
     "Direct v1 event bus, typed facade, tool shapes, and channel absence",
+    [
+      "event requests require live parent context and stop after unload",
+      "malformed envelopes and parameters produce correlated errors without work",
+      "a successful run exposes exact public records and bounded ordered tagged updates",
+      "reference compatibility fixture stays pinned and all unverified channels remain absent",
+    ],
   ],
   [
     "test/reference-differential.test.mjs",
     "Pinned @gotgenes/pi-subagents 25.0.5 differential traces and schemas",
+    [
+      "pinned reference spawn tool schema matches the checked-in argument inventory",
+      "pinned reference observer produces the checked-in differential traces",
+    ],
   ],
-  ["test/rpc-baseline.test.mjs", "Real Pi 1.7.0 RPC startup, correlation, and settlement baseline"],
+  [
+    "test/rpc-baseline.test.mjs",
+    "Real Pi 1.7.0 RPC startup, correlation, and settlement baseline",
+    [
+      "pinned Pi 1.7.0 RPC child settles after a correlated prompt in a temporary project",
+      "an accepted RPC prompt that fails at the provider is not reported as success",
+      "a stalled RPC command cannot prevent cancellation",
+    ],
+  ],
   [
     "test/foreground.test.mjs",
     "Real Pi 1.7.0 foreground supervision, UI refusal/confirm opt-in, and fault injection",
+    [
+      "real Pi rejects executable, cwd and tool overrides before calling subagent",
+      "deadline survives forced shutdown and the owned child is reaped",
+      "deadline after prompt dispatch is uncertain and child is reaped",
+    ],
   ],
   [
     "test/background.test.mjs",
     "Real Pi 1.7.0 background lifecycle, steer/abort, session restore, and crash recovery",
+    [
+      "a Pi host crash after workflow dispatch restores uncertainty without retry",
+      "a crash during continue dispatch leaves uncertain work that only a human decision can resume",
+      "a crash after the observation is produced but before its durable write strands the attempt",
+      "a separate Pi host process restores records and isolates a switched session",
+      "session file reopen restores an active child as interrupted and refuses unsafe resume",
+      "real Pi acknowledges a running steer without equating it with delivery",
+      "real Pi abort after prompt acceptance leaves an uncertain stopped record",
+    ],
   ],
   [
     "test/saved-workflow.test.mjs",
     "Saved definitions, frozen snapshots, deny-wins tool policy, and pre-dispatch rejection",
+    [
+      "a saved single-step DAG completes without model planning and stays frozen after a later edit",
+      "a project definition wins a name collision with the user definition",
+      "invalid launches reject before dispatch with no journal and no child",
+      "status shows the effective cwd, profile, and deny-wins tools",
+      "run settings resolve below step settings with deny-wins",
+    ],
   ],
   [
     "test/planner-workflow.test.mjs",
     "Bounded instruction planner, one-off and saved instructions, and pre-dispatch failures",
+    [
+      "a one-off launch plans through the configured planner and freezes the plan before dispatch",
+      "a planner deadline expiry fails the launch before any dispatch",
+      "an untrusted project cannot plan one-off instructions",
+      "planner launches beyond the in-flight cap are rejected with a capacity failure",
+    ],
   ],
   [
     "test/dependent-steps.test.mjs",
     "Workflow DAG fan-out/join, provenance, shared slots, and capacity expiry",
+    [
+      "a fan-out/join plan materializes declared results and honors the run cap",
+      "only declared result references are materialized into a dependent prompt",
+      "an outputSchema violation fails the step with honest evidence and blocks dependents",
+      "a shared-slot wait expires as capacity_wait_expired",
+      "a failed step cancels running siblings and blocks never-dispatched steps",
+      "a workspace deleted mid-run fails the dependent as unauthorized",
+    ],
   ],
   [
     "test/continuation.test.mjs",
     "Cross-controller lease fencing, scope isolation, human recovery, and takeover",
+    [
+      "a stale controller cannot write or dispatch after its lease is fenced",
+      "a session without scope authorization cannot read or continue another session's run",
+      "human recover attests an uncertain attempt, preserves the original evidence, and continue resumes from the attested output",
+      "human recover retry requires an explicit duplicate-effect acknowledgment and queues a new attempt",
+      "human recover abandon closes an uncertain attempt and fails the run without redispatch",
+      "real controller crashes at intent-before-dispatch, dispatch-before-observation, and observation-before-durable-write recover safely across stale leases and competing controllers",
+      "repeated stops of a completed workflow do not accumulate lease files",
+      "shutdown requests cancellation even when its stopping journal write fails",
+      "continue preserves images across a real crash after an image-bearing session launch",
+    ],
   ],
   [
     "test/journal-quota.test.mjs",
     "Durable workflow journal quota, result headroom, and terminal-only pruning",
+    [
+      "a launch under quota pressure evicts the oldest terminal run only",
+      "a launch is rejected when terminal pruning cannot make room",
+      "uncertain evidence is never pruned even under quota pressure",
+    ],
   ],
   [
     "test/bounds-and-load.test.mjs",
     "Numeric defaults, override bounds, aggregate simultaneous load, and config-shift takeover",
+    [
+      "every shipped numeric default and override bound accepts min/max and rejects one past",
+      "aggregate simultaneous defaults saturate activeRuns, parallelSteps, maxSteps, and childSlots together",
+      "tightened configuration between launch and takeover applies on continue",
+    ],
   ],
-  ["test/ultracode.test.mjs", "/ultracode command parsing, launches, and planner/runner bounds"],
+  [
+    "test/ultracode.test.mjs",
+    "/ultracode command parsing, launches, and planner/runner bounds",
+    [
+      "/ultracode launches one background workflow from the request text",
+      "/ultracode reports planner failures before any dispatch",
+      "/ultracode reports post-dispatch runner failure without replay",
+      "/ultracode refuses untrusted projects without dispatching",
+    ],
+  ],
   [
     "test/session-routing.test.mjs",
-    "Session-local /ultracode routing, consent checkpoint, and explicit normal-Pi choice",
+    "Session-local /ultracode routing, consent checkpoint, image preservation, and no fallback",
+    [
+      "/ultracode on and off toggle session mode visibly for this session only",
+      "a new session starts with routing off even after mode was on in the previous session",
+      "an ambiguous prompt asks before either route starts; normal Pi continues the original",
+      "a substantive prompt shows the frozen plan and limits and dispatches nothing before approval",
+      "declining the plan cancels without a fallback choice or replay",
+      "a planner failure reports the error without a fallback choice or coding step",
+      "real Pi delivers images in order to the planner and each approved step",
+      "session routing accepts exactly 8 images and exactly 4 MiB serialized attachments",
+      "pasted clipboard image paths attach to workflows and keep image-only prompts in normal Pi",
+    ],
   ],
   [
     "test/ultracode.pi.integration.test.mjs",
     "Real Pi 1.7.0 interactive TUI/PTY routing and command integration",
+    [
+      "Pi routes /ultracode on and off through its TUI parser without dispatching",
+      "Pi TUI launches and settles one explicit request",
+      "Pi TUI session routing: ambiguity asks first, consent precedes dispatch, decline cancels without fallback, and /new resets the mode",
+      "Pi TUI session routing: a post-dispatch failure reports without a normal-Pi fallback choice or replay",
+      "Pi TUI session routing: pre-dispatch planner failure reports without fallback or workflow dispatch",
+      "Pi TUI session routing: pasted clipboard images reach the planner and coding steps in order",
+    ],
   ],
   [
     "test/pack-smoke.test.mjs",
     "Packed @pixt/subagents tarball install, TS/ESM consumer, and real Pi 1.7.0 load",
+    [
+      "packed @pixt/subagents tarball installs, typechecks, externalizes peers, and loads in real Pi 1.7.0",
+    ],
   ],
 ];
 
@@ -125,9 +246,12 @@ export function evaluateVitestResults(vitestJson, vitestExit = 0, packageRoot = 
     let passed = 0;
     let failed = 0;
     let skipped = 0;
+    const passedTitles = new Set();
     for (const assertion of suite.assertionResults ?? []) {
-      if (assertion.status === "passed") passed++;
-      else if (assertion.status === "failed") {
+      if (assertion.status === "passed") {
+        passed++;
+        passedTitles.add(assertion.title ?? assertion.fullName);
+      } else if (assertion.status === "failed") {
         failed++;
         skippedOrFailed.push({ file: rel, name: assertion.fullName, status: assertion.status });
       } else {
@@ -139,7 +263,7 @@ export function evaluateVitestResults(vitestJson, vitestExit = 0, packageRoot = 
       failed = 1;
       skippedOrFailed.push({ file: rel, name: suite.message || "Suite failed", status: "failed" });
     }
-    byFile.set(rel, { passed, failed, skipped });
+    byFile.set(rel, { passed, failed, skipped, passedTitles });
   }
 
   const uncategorized = [...byFile.keys()].filter(
@@ -153,20 +277,37 @@ export function evaluateVitestResults(vitestJson, vitestExit = 0, packageRoot = 
     });
   }
 
-  const suites = CORE_EVIDENCE_SUITES.map(([file, description]) => {
-    const counts = byFile.get(file) ?? { passed: 0, failed: 0, skipped: 0 };
+  const suites = CORE_EVIDENCE_SUITES.map(([file, description, requiredProofs = []]) => {
+    const counts = byFile.get(file) ?? {
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      passedTitles: new Set(),
+    };
     const missing = !byFile.has(file);
     const empty = !missing && counts.passed === 0 && counts.failed === 0 && counts.skipped === 0;
+    let missingProofs = 0;
     if (missing) {
       skippedOrFailed.push({ file, name: "Missing core proof suite", status: "missing" });
     } else if (empty) {
       skippedOrFailed.push({ file, name: "Core proof suite executed 0 tests", status: "empty" });
+    } else {
+      for (const proof of requiredProofs) {
+        if (!counts.passedTitles.has(proof)) {
+          missingProofs++;
+          skippedOrFailed.push({
+            file,
+            name: `Missing required core proof: ${proof}`,
+            status: "missing_proof",
+          });
+        }
+      }
     }
     return {
       file,
       description,
       passed: counts.passed,
-      failed: missing || empty ? 1 : counts.failed,
+      failed: (missing || empty ? 1 : counts.failed) + missingProofs,
       skipped: counts.skipped,
     };
   });

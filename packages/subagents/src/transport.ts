@@ -2,6 +2,7 @@ import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { isObjectLike } from "./object.js";
 
 /**
@@ -113,9 +114,11 @@ export async function runChild(
   onControl?: (control: ChildControl) => void,
   abortGraceMs = 30_000,
   maxResultBytes = directResultLimitBytes,
+  images?: ImageContent[],
 ): Promise<Outcome> {
-  // The result is only part of the RPC record, which also carries message metadata.
-  const maxRecordBytes = Math.max(maxRecord, maxResultBytes + 64 * 1024);
+  // Pi echoes the submitted user blocks in RPC events; budget their validated bytes too.
+  const imageBytes = images ? Buffer.byteLength(JSON.stringify(images)) : 0;
+  const maxRecordBytes = Math.max(maxRecord, maxResultBytes + 64 * 1024) + imageBytes;
   let child: ChildProcessWithoutNullStreams;
   try {
     child = spawn(
@@ -265,7 +268,7 @@ export async function runChild(
           fail("transport_lost", "Invalid state response");
           return;
         }
-        if (!aborting) issue("prompt", { message: prompt });
+        if (!aborting) issue("prompt", { message: prompt, ...(images?.length ? { images } : {}) });
       } else {
         if (!isObjectLike(record.data) || typeof record.data.disposition !== "string") {
           fail("transport_lost", "Invalid prompt disposition");

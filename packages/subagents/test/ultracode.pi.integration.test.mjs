@@ -1,5 +1,7 @@
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -126,33 +128,6 @@ test("Pi routes /ultracode on and off through its TUI parser without dispatching
     } finally {
       await fixture.close();
     }
-  }
-});
-
-test("Pi /ultracode skip sends exactly one request through normal Pi and never plans", {
-  timeout: 30_000,
-}, async () => {
-  const fixture = await createPiFixture();
-  try {
-    const run = await runPi(
-      fixture.directory,
-      "/ultracode skip summarize the repository",
-      {
-        PI_CODING_AGENT_DIR: fixture.agentDir,
-      },
-      false,
-    );
-    expect(run.providerRequests).toHaveLength(1);
-    expect(
-      run.providerRequests[0].messages
-        .filter(({ role }) => role === "user")
-        .map(({ content }) => content),
-    ).toEqual([[text("summarize the repository")]]);
-    expect(run.terminalOutput).toContain("Pi command-routing test settled.");
-    expect(fixture.plannerBodies).toHaveLength(0);
-    expect(fixture.codingBodies).toHaveLength(0);
-  } finally {
-    await fixture.close();
   }
 });
 
@@ -349,16 +324,18 @@ async function spawnPiTui(fixture) {
       if (visible().split(needle).length - 1 >= count) return;
       await sleep(250);
     }
-    throw new Error(`timed out waiting for ${count}x ${JSON.stringify(needle)}`);
+    throw new Error(
+      `timed out waiting for ${count}x ${JSON.stringify(needle)}\n--- VISIBLE ---\n${visible().slice(-1500)}`,
+    );
   };
-  return { proc, sleep, waitForCount };
+  return { proc, sleep, waitForCount, visible };
 }
 
-test("Pi TUI session routing: ambiguity asks first, consent precedes dispatch, and /new resets the mode", {
+test("Pi TUI session routing: ambiguity asks first, consent precedes dispatch, decline cancels without fallback, and /new resets the mode", {
   timeout: 120_000,
 }, async () => {
   const fixture = await createPiFixture();
-  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const { proc, sleep, waitForCount, visible } = await spawnPiTui(fixture);
   const substantive =
     "implement a plugin system for the editor, and then add a workflow integration";
   try {
@@ -379,12 +356,11 @@ test("Pi TUI session routing: ambiguity asks first, consent precedes dispatch, a
     await sleep(500);
     expect(fixture.plannerBodies).toHaveLength(1);
     expect(fixture.codingBodies).toHaveLength(0);
-    // Esc declines: typed consent_declined, decline offers normal Pi or cancel;
-    // cancelling sends nothing anywhere.
+    // Esc declines: typed consent_declined, no normal-Pi fallback choice or replay.
     proc.write("\x1b");
-    await waitForCount("Send this request through normal Pi instead?", 1);
-    proc.write("\x1b[B\r");
-    await sleep(1_500);
+    await waitForCount('"code":"consent_declined"', 1);
+    await sleep(1_000);
+    expect(visible()).not.toContain("through normal Pi instead?");
     expect(fixture.codingBodies).toHaveLength(0);
     // Approving dispatches exactly once and settles completed.
     proc.write(`${substantive}\r`);
@@ -411,11 +387,11 @@ test("Pi TUI session routing: ambiguity asks first, consent precedes dispatch, a
   }
 });
 
-test("Pi TUI session routing: a post-dispatch failure offers normal Pi as a separate choice", {
+test("Pi TUI session routing: a post-dispatch failure reports without a normal-Pi fallback choice or replay", {
   timeout: 120_000,
 }, async () => {
   const fixture = await createPiFixture({ destroyCoding: true });
-  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const { proc, sleep, waitForCount, visible } = await spawnPiTui(fixture);
   const substantive =
     "implement a plugin system for the editor, and then add a workflow integration";
   try {
@@ -426,12 +402,9 @@ test("Pi TUI session routing: a post-dispatch failure offers normal Pi as a sepa
     await waitForCount("Run this workflow?", 1);
     proc.write("\x1b[B\r"); // down to Approve, enter
     await waitForCount('"code":"transport_lost"', 1);
-    await waitForCount("through normal Pi instead?", 1);
+    await sleep(1_000);
+    expect(visible()).not.toContain("through normal Pi instead?");
     expect(fixture.codingBodies).toHaveLength(1);
-    proc.write("\r"); // first option: Use normal Pi
-    await waitForCodingRequests(fixture, sleep, 2);
-    expect(fixture.codingBodies).toHaveLength(2);
-    expect(fixture.codingBodies[1]).toContain(substantive);
   } finally {
     try {
       proc.kill();
@@ -442,7 +415,7 @@ test("Pi TUI session routing: a post-dispatch failure offers normal Pi as a sepa
   }
 });
 
-test("Pi TUI session routing: questions, skip, decline fallback, and /ultracode off", {
+test("Pi TUI session routing: questions stay in normal Pi and /ultracode off disables routing", {
   timeout: 120_000,
 }, async () => {
   const fixture = await createPiFixture();
@@ -460,29 +433,13 @@ test("Pi TUI session routing: questions, skip, decline fallback, and /ultracode 
     expect(fixture.plannerBodies).toHaveLength(0);
     expect(fixture.codingBodies[0]).toContain("what does this file do?");
 
-    // /ultracode skip while session mode is on sends once to normal Pi and keeps mode on.
-    proc.write("/ultracode skip bypass routing once\r");
-    await waitForCodingRequests(fixture, sleep, 2);
-    expect(fixture.plannerBodies).toHaveLength(0);
-    expect(fixture.codingBodies[1]).toContain("bypass routing once");
-
-    // Decline workflow -> choosing "Use normal Pi" submits the original request once.
-    proc.write(`${substantive}\r`);
-    await waitForCount("Run this workflow?", 1);
-    proc.write("\x1b");
-    await waitForCount("Send this request through normal Pi instead?", 1);
-    proc.write("\r"); // first option: Use normal Pi
-    await waitForCodingRequests(fixture, sleep, 3);
-    expect(fixture.plannerBodies).toHaveLength(1);
-    expect(fixture.codingBodies[2]).toContain(substantive);
-
     // /ultracode off disables routing for subsequent substantive prompts.
     proc.write("/ultracode off\r");
     await waitForCount("session mode is off", 1);
     proc.write(`${substantive}\r`);
-    await waitForCodingRequests(fixture, sleep, 4);
-    expect(fixture.plannerBodies).toHaveLength(1);
-    expect(fixture.codingBodies[3]).toContain(substantive);
+    await waitForCodingRequests(fixture, sleep, 2);
+    expect(fixture.plannerBodies).toHaveLength(0);
+    expect(fixture.codingBodies[1]).toContain(substantive);
   } finally {
     try {
       proc.kill();
@@ -493,11 +450,11 @@ test("Pi TUI session routing: questions, skip, decline fallback, and /ultracode 
   }
 });
 
-test("Pi TUI session routing: pre-dispatch planner failure offers normal Pi without workflow dispatch", {
+test("Pi TUI session routing: pre-dispatch planner failure reports without fallback or workflow dispatch", {
   timeout: 120_000,
 }, async () => {
   const fixture = await createPiFixture({ plannerContent: "not-valid-plan-json" });
-  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const { proc, sleep, waitForCount, visible } = await spawnPiTui(fixture);
   const substantive =
     "implement a plugin system for the editor, and then add a workflow integration";
   try {
@@ -506,15 +463,66 @@ test("Pi TUI session routing: pre-dispatch planner failure offers normal Pi with
     await waitForCount("session mode is on", 1);
     proc.write(`${substantive}\r`);
     await waitForCount('"code":"planner_failed"', 1);
-    await waitForCount("Send this request through normal Pi instead?", 1);
-    expect(fixture.codingBodies).toHaveLength(0);
-    proc.write("\r"); // first option: Use normal Pi
-    await waitForCodingRequests(fixture, sleep, 1);
+    await sleep(1_000);
+    expect(visible()).not.toContain("through normal Pi instead?");
     expect(fixture.plannerBodies).toHaveLength(1);
-    expect(fixture.codingBodies).toHaveLength(1);
-    expect(fixture.codingBodies[0]).toContain(substantive);
+    expect(fixture.codingBodies).toHaveLength(0);
     await expect(readdir(workflowDirectory(fixture.directory))).rejects.toThrow();
   } finally {
+    try {
+      proc.kill();
+    } catch {
+      // The process may already have exited; fixture teardown owns the rest.
+    }
+    await fixture.close();
+  }
+});
+
+test("Pi TUI session routing: pasted clipboard images reach the planner and coding steps in order", {
+  timeout: 120_000,
+}, async () => {
+  const pngA =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  const pngB =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+  const clipA = path.join(tmpdir(), `pi-clipboard-${randomUUID()}.png`);
+  const clipB = path.join(tmpdir(), `pi-clipboard-${randomUUID()}.png`);
+  await writeFile(clipA, Buffer.from(pngA, "base64"));
+  await writeFile(clipB, Buffer.from(pngB, "base64"));
+  const fixture = await createPiFixture();
+  const { proc, sleep, waitForCount } = await spawnPiTui(fixture);
+  const imageUrls = (body) =>
+    JSON.parse(body)
+      .messages.filter((message) => message.role === "user" && Array.isArray(message.content))
+      .flatMap((message) => message.content)
+      .filter((part) => part.type === "image_url")
+      .map((part) => part.image_url.url);
+  try {
+    await sleep(4_000);
+    proc.write("/ultracode on\r");
+    await waitForCount("session mode is on", 1);
+
+    // Substantive prompt with two pasted clipboard paths preserves both images in order.
+    proc.write(
+      `implement a plugin system for the editor, and then add a workflow integration ${clipA} ${clipB}\r`,
+    );
+    await waitForCount("2 attached image(s)", 1);
+    await waitForCount("Run this workflow?", 1);
+    expect(fixture.codingBodies).toHaveLength(0);
+    proc.write("\x1b[B\r"); // Approve workflow
+    await waitForCount('"completed"', 1);
+
+    const expected = [`data:image/png;base64,${pngA}`, `data:image/png;base64,${pngB}`];
+    expect(fixture.plannerBodies.map(imageUrls)).toEqual([expected]);
+    expect(fixture.codingBodies.map(imageUrls)).toEqual([expected]);
+
+    // Image-only clipboard paste stays in normal Pi without hitting the planner.
+    proc.write(`${clipA}\r`);
+    await waitForCodingRequests(fixture, sleep, 2);
+    expect(fixture.plannerBodies).toHaveLength(1);
+    expect(imageUrls(fixture.codingBodies[1])).toEqual([]);
+  } finally {
+    await Promise.all([unlink(clipA).catch(() => {}), unlink(clipB).catch(() => {})]);
     try {
       proc.kill();
     } catch {

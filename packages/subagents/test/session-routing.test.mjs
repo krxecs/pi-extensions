@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, realpath } from "node:fs/promises";
+import { readFile, realpath, symlink, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test } from "vitest";
 import { createSubagentsExtension } from "../dist/index.mjs";
@@ -87,6 +89,7 @@ function host(
   const sendOptions = [];
   const answers = [...selectAnswers];
   let deferredSelect = null;
+  let heldSelect = null;
   let idleCalls = 0;
   let sessionId = "parent-1";
   const compacting = () => idleCalls <= compactingChecks;
@@ -118,7 +121,12 @@ function host(
     select: (title, options) => {
       selects.push({ title, options });
       if (selectThrows) return Promise.reject(new Error("ui exploded"));
-      if (deferredSelect) return deferredSelect.promise;
+      if (deferredSelect) {
+        const pending = deferredSelect;
+        deferredSelect = null;
+        heldSelect = pending;
+        return pending.promise;
+      }
       return Promise.resolve(answers.length > 0 ? answers.shift() : undefined);
     },
     setStatus: (key, value) => statuses.push({ key, value }),
@@ -151,8 +159,8 @@ function host(
       deferredSelect = { promise, resolve };
     },
     resolveSelect(answer) {
-      deferredSelect?.resolve(answer);
-      deferredSelect = null;
+      heldSelect?.resolve(answer);
+      heldSelect = null;
     },
     async sessionStart(nextSessionId = sessionId) {
       sessionId = nextSessionId;
@@ -207,28 +215,17 @@ test("/ultracode on and off toggle session mode visibly for this session only", 
   }
 });
 
-test("/ultracode skip sends exactly one request through normal Pi without changing mode", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    await h.command("ultracode", "skip fix the small typo in the readme");
-    expect(h.userMessages).toEqual(["fix the small typo in the readme"]);
-    // Mode unchanged: still on after the skipped request.
-    expect(lastStatus(h)).toEqual({ key: "ultracode", value: "session mode on" });
-    expect(f.plannerRequests()).toBe(0);
-    expect(f.codingRequests()).toBe(0);
-    await h.command("ultracode", "skip another small request");
-    expect(h.userMessages).toEqual(["fix the small typo in the readme", "another small request"]);
-  } finally {
-    await f.close();
-  }
-});
-
 const SUBSTANTIVE = "implement a plugin system for the editor, and then add a workflow integration";
+const IMAGES = [
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC",
+].map((data) => ({ type: "image", mimeType: "image/png", data }));
+const imageUrls = (body) =>
+  JSON.parse(body)
+    .messages.filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content)
+    .filter((part) => part.type === "image_url")
+    .map((part) => part.image_url.url);
 
 test("a new session starts with routing off even after mode was on in the previous session", {
   timeout: 20_000,
@@ -244,6 +241,217 @@ test("a new session starts with routing off even after mode was on in the previo
     expect(f.plannerRequests()).toBe(0);
     expect(f.codingRequests()).toBe(0);
     expect(h.selects).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("real Pi delivers images in order to the planner and each approved step", {
+  timeout: 30_000,
+}, async () => {
+  const f = await fixture({ plannerContent: TWO_STEP_CONTENT });
+  try {
+    const h = host(f.directory);
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+    h.holdSelect();
+    const pending = h.input(SUBSTANTIVE, { images: IMAGES });
+    await until(async () => h.selects[0]);
+    const expected = IMAGES.map(({ mimeType, data }) => `data:${mimeType};base64,${data}`);
+    expect(f.plannerBodies.map(imageUrls)).toEqual([expected]);
+    expect(f.codingRequests()).toBe(0);
+    expect(existsSync(journalDir(f.directory))).toBe(false);
+    const consent = h.notifications.at(-1).message;
+    expect(consent).toContain("2 attached image(s)");
+    expect(consent).not.toContain(IMAGES[0].data);
+    h.resolveSelect("Approve workflow");
+    expect(await pending).toEqual({ action: "handled" });
+    const status = await until(async () =>
+      h.notifications.find((entry) => entry.message.includes('"action":"status"')),
+    );
+    expect(JSON.parse(status.message)).toMatchObject({ ok: true, result: { state: "completed" } });
+    expect(f.codingBodies.map(imageUrls)).toEqual([expected, expected]);
+    expect(status.message).not.toContain(IMAGES[0].data);
+    expect(status.message).not.toContain('"images"');
+    const { id } = JSON.parse(status.message).result;
+    const journal = JSON.parse(
+      await readFile(path.join(journalDir(f.directory), `${id}.json`), "utf8"),
+    );
+    expect(journal.images).toEqual(IMAGES);
+  } finally {
+    await f.close();
+  }
+});
+
+test("declining an image-bearing plan never replays text or images", {
+  timeout: 20_000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const h = host(f.directory, { selectAnswers: ["Decline workflow", "Use normal Pi"] });
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+    expect(await h.input(SUBSTANTIVE, { images: IMAGES })).toEqual({ action: "handled" });
+    expect(h.userMessages).toEqual([]);
+    expect(h.selects).toHaveLength(1);
+    expect(f.codingRequests()).toBe(0);
+    expect(existsSync(journalDir(f.directory))).toBe(false);
+  } finally {
+    await f.close();
+  }
+});
+
+test("invalid image attachments fail before planning without replay", {
+  timeout: 20_000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const h = host(f.directory, { selectAnswers: ["Use normal Pi", "Cancel", "Cancel"] });
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+    const invalid = [{ type: "image", data: "not-base64", mimeType: "image/png" }];
+    expect(await h.input(SUBSTANTIVE, { images: invalid })).toEqual({ action: "handled" });
+    const oversized = Array.from({ length: 9 }, () => ({
+      type: "image",
+      data: "AA==",
+      mimeType: "image/png",
+    }));
+    expect(await h.input(SUBSTANTIVE, { images: oversized })).toEqual({ action: "handled" });
+    expect(
+      await h.input(SUBSTANTIVE, { images: [{ ...IMAGES[0], data: "AAAA".repeat(1024 * 1024) }] }),
+    ).toEqual({ action: "handled" });
+    expect(
+      h.notifications.filter(({ message }) => message.includes('"code":"invalid_request"')),
+    ).toHaveLength(3);
+    expect(f.plannerRequests()).toBe(0);
+    expect(h.userMessages).toEqual([]);
+    expect(h.selects).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("session routing accepts exactly 8 images and exactly 4 MiB serialized attachments", {
+  timeout: 30_000,
+}, async () => {
+  const f = await fixture();
+  try {
+    const h = host(f.directory, { selectAnswers: ["Approve workflow", "Approve workflow"] });
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+
+    const eightImages = Array.from({ length: 8 }, (_, index) => IMAGES[index % 2]);
+    expect(await h.input(SUBSTANTIVE, { images: eightImages })).toEqual({ action: "handled" });
+    await until(async () =>
+      h.notifications.filter((entry) => entry.message.includes('"state":"completed"')).length === 1
+        ? true
+        : undefined,
+    );
+    expect(f.plannerBodies.map(imageUrls)[0]).toEqual(
+      eightImages.map(({ mimeType, data }) => `data:${mimeType};base64,${data}`),
+    );
+    expect(f.codingBodies.map(imageUrls)[0]).toEqual(
+      eightImages.map(({ mimeType, data }) => `data:${mimeType};base64,${data}`),
+    );
+
+    // 5 image/jpeg entries have JSON overhead 5 * 50 + 6 = 256 bytes, leaving
+    // 4 * 1024 * 1024 - 256 = 4,194,048 base64 bytes (divisible by 4) for an exact 4 MiB array.
+    const exactFourMib = [
+      { type: "image", data: "A".repeat(4_194_032), mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+    ];
+    expect(Buffer.byteLength(JSON.stringify(exactFourMib))).toBe(4 * 1024 * 1024);
+    expect(await h.input(SUBSTANTIVE, { images: exactFourMib })).toEqual({ action: "handled" });
+    const secondStatus = await until(async () => {
+      const done = h.notifications.filter((entry) => entry.message.includes('"state":"completed"'));
+      return done.length === 2 ? done[1] : undefined;
+    });
+    expect(f.codingBodies).toHaveLength(2);
+    const secondId = JSON.parse(secondStatus.message).result.id;
+    const journal = JSON.parse(
+      await readFile(path.join(journalDir(f.directory), `${secondId}.json`), "utf8"),
+    );
+    expect(journal.images).toEqual(exactFourMib);
+
+    // One 4-byte base64 unit over 4 MiB fails before planning.
+    const overFourMib = [
+      { type: "image", data: "A".repeat(4_194_036), mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+      { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+    ];
+    expect(Buffer.byteLength(JSON.stringify(overFourMib))).toBe(4 * 1024 * 1024 + 4);
+    expect(await h.input(SUBSTANTIVE, { images: overFourMib })).toEqual({ action: "handled" });
+    expect(h.notifications.at(-1).message).toContain('"code":"invalid_request"');
+    expect(f.plannerRequests()).toBe(2);
+  } finally {
+    await f.close();
+  }
+});
+
+test("pasted clipboard image paths attach to workflows and keep image-only prompts in normal Pi", {
+  timeout: 30_000,
+}, async () => {
+  const f = await fixture({ plannerContent: TWO_STEP_CONTENT });
+  const clipValid = path.join(tmpdir(), `pi-clipboard-${randomUUID()}.png`);
+  const clipInvalid = path.join(tmpdir(), `pi-clipboard-${randomUUID()}.png`);
+  const clipLink = path.join(tmpdir(), `pi-clipboard-${randomUUID()}.png`);
+  const pngBytes = Buffer.from(IMAGES[0].data, "base64");
+  await writeFile(clipValid, pngBytes);
+  await writeFile(clipInvalid, Buffer.from("not-a-png"));
+  await symlink(clipValid, clipLink);
+  try {
+    const h = host(f.directory, { selectAnswers: ["Approve workflow"] });
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+
+    // An image-only clipboard paste stays in normal Pi untouched.
+    expect(await h.input(clipValid)).toEqual({ action: "continue" });
+    expect(f.plannerRequests()).toBe(0);
+
+    // Invalid content or symlinked clipboard paths fail before planning without replay.
+    expect(await h.input(`${SUBSTANTIVE} ${clipInvalid}`)).toEqual({ action: "handled" });
+    expect(await h.input(`${SUBSTANTIVE} ${clipLink}`)).toEqual({ action: "handled" });
+    expect(
+      h.notifications.filter(({ message }) => message.includes('"code":"invalid_request"')),
+    ).toHaveLength(2);
+    expect(f.plannerRequests()).toBe(0);
+
+    // Valid pasted clipboard image reaches planner and every approved coding step.
+    expect(await h.input(`${SUBSTANTIVE} ${clipValid}`)).toEqual({ action: "handled" });
+    const status = await until(async () =>
+      h.notifications.find((entry) => entry.message.includes('"action":"status"')),
+    );
+    expect(JSON.parse(status.message)).toMatchObject({ ok: true, result: { state: "completed" } });
+    const expected = [`data:image/png;base64,${IMAGES[0].data}`];
+    expect(f.plannerBodies.map(imageUrls)).toEqual([expected]);
+    expect(f.codingBodies.map(imageUrls)).toEqual([expected, expected]);
+  } finally {
+    await Promise.all([
+      unlink(clipValid).catch(() => {}),
+      unlink(clipInvalid).catch(() => {}),
+      unlink(clipLink).catch(() => {}),
+    ]);
+    await f.close();
+  }
+});
+
+test("image-bearing questions remain in normal Pi untouched", { timeout: 20_000 }, async () => {
+  const f = await fixture();
+  try {
+    const h = host(f.directory);
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+    const images = [
+      { type: "image", data: Buffer.from("pic").toString("base64"), mimeType: "image/png" },
+    ];
+    expect(await h.input("what is in this picture?", { images })).toEqual({ action: "continue" });
+    expect(f.plannerRequests()).toBe(0);
+    expect(h.userMessages).toEqual([]);
   } finally {
     await f.close();
   }
@@ -275,6 +483,21 @@ test("ordinary questions and small edits remain in normal Pi while mode is on", 
     expect(f.plannerRequests()).toBe(0);
     expect(f.codingRequests()).toBe(0);
     expect(h.selects).toHaveLength(0);
+  } finally {
+    await f.close();
+  }
+});
+
+test("broad short edit requests ask before routing", { timeout: 20_000 }, async () => {
+  const f = await fixture();
+  try {
+    const h = host(f.directory, { selectAnswers: ["Use normal Pi"] });
+    await h.sessionStart();
+    await h.command("ultracode", "on");
+    expect(await h.input("fix all bugs")).toEqual({ action: "continue" });
+    expect(h.selects).toHaveLength(1);
+    expect(f.plannerRequests()).toBe(0);
+    expect(f.codingRequests()).toBe(0);
   } finally {
     await f.close();
   }
@@ -353,6 +576,7 @@ test("a substantive prompt shows the frozen plan and limits and dispatches nothi
     expect(planNotification.message).toContain("Reply BACKGROUND_OK");
     expect(planNotification.message).toContain("only");
     expect(planNotification.message).toContain("coding");
+    expect(planNotification.message).toContain("tools: allow [read, bash, edit, write] deny []");
     expect(planNotification.message).toContain("8");
     expect(h.selects[0].options).toEqual(["Decline workflow", "Approve workflow"]);
     h.resolveSelect("Approve workflow");
@@ -387,7 +611,7 @@ test("a substantive prompt shows the frozen plan and limits and dispatches nothi
   }
 });
 
-test("declining the plan offers normal Pi or cancellation; normal Pi resubmits the original exactly once", {
+test("declining the plan cancels without a fallback choice or replay", {
   timeout: 20_000,
 }, async () => {
   const f = await fixture();
@@ -396,23 +620,7 @@ test("declining the plan offers normal Pi or cancellation; normal Pi resubmits t
     await h.sessionStart();
     await h.command("ultracode", "on");
     expect(await h.input(SUBSTANTIVE)).toEqual({ action: "handled" });
-    expect(h.selects).toHaveLength(2);
-    expect(h.selects[1].options).toEqual(["Use normal Pi", "Cancel"]);
-    expect(h.userMessages).toEqual([SUBSTANTIVE]);
-    expect(f.codingRequests()).toBe(0);
-    expect(existsSync(journalDir(f.directory))).toBe(false);
-  } finally {
-    await f.close();
-  }
-});
-
-test("declining the plan and cancelling sends nothing anywhere", { timeout: 20_000 }, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory, { selectAnswers: ["Decline workflow", "Cancel"] });
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    expect(await h.input(SUBSTANTIVE)).toEqual({ action: "handled" });
+    expect(h.selects).toHaveLength(1);
     expect(h.userMessages).toEqual([]);
     expect(f.codingRequests()).toBe(0);
     expect(existsSync(journalDir(f.directory))).toBe(false);
@@ -439,7 +647,7 @@ test("choosing workflow for an ambiguous prompt still requires plan approval bef
   }
 });
 
-test("a planner failure offers normal Pi as a separate choice and dispatches no coding step", {
+test("a planner failure reports the error without a fallback choice or coding step", {
   timeout: 20_000,
 }, async () => {
   const f = await fixture({ plannerContent: "sure, here is a plan: I will do it" });
@@ -451,28 +659,11 @@ test("a planner failure offers normal Pi as a separate choice and dispatches no 
     const failure = h.notifications.find((n) => n.message.includes("planner_failed"));
     expect(failure).toBeDefined();
     expect(failure.message).toContain("No workflow steps started");
-    expect(h.selects).toHaveLength(1);
-    expect(h.selects[0].options).toEqual(["Use normal Pi", "Cancel"]);
-    expect(h.userMessages).toEqual([SUBSTANTIVE]);
+    expect(h.selects).toHaveLength(0);
+    expect(h.userMessages).toEqual([]);
     expect(f.plannerRequests()).toBe(1);
     expect(f.codingRequests()).toBe(0);
     expect(existsSync(journalDir(f.directory))).toBe(false);
-  } finally {
-    await f.close();
-  }
-});
-
-test("a planner failure cancelled at the offer sends nothing anywhere", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture({ plannerContent: "sure, here is a plan: I will do it" });
-  try {
-    const h = host(f.directory, { selectAnswers: ["Cancel"] });
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    expect(await h.input(SUBSTANTIVE)).toEqual({ action: "handled" });
-    expect(h.userMessages).toEqual([]);
-    expect(f.codingRequests()).toBe(0);
   } finally {
     await f.close();
   }
@@ -492,9 +683,7 @@ test("a post-dispatch session-run failure warns about effects and never replays 
     );
     expect(settle.message).toContain("work may already have had effects");
     expect(settle.message).toContain("Nothing was retried or replayed automatically");
-    expect(settle.message).toContain("resubmitting in normal Pi is a separate choice");
-    await until(async () => (h.selects.length === 2 ? true : undefined));
-    expect(h.selects[1].options).toEqual(["Use normal Pi", "Cancel"]);
+    expect(h.selects).toHaveLength(1);
     await sleep(300);
     expect(f.codingRequests()).toBe(1);
     expect(h.userMessages).toEqual([]);
@@ -503,7 +692,7 @@ test("a post-dispatch session-run failure warns about effects and never replays 
   }
 });
 
-test("only top-level interactive idle prompts are routed; rpc, extension, streaming and image prompts continue", {
+test("only top-level interactive idle prompts are routed; rpc, extension, and streaming prompts continue", {
   timeout: 20_000,
 }, async () => {
   const f = await fixture();
@@ -516,7 +705,6 @@ test("only top-level interactive idle prompts are routed; rpc, extension, stream
       { source: "extension" },
       { streamingBehavior: "steer" },
       { streamingBehavior: "followUp" },
-      { images: [{ type: "image", data: "AA==", mimeType: "image/png" }] },
     ]) {
       expect(await h.input(SUBSTANTIVE, event)).toEqual({ action: "continue" });
     }
@@ -566,50 +754,6 @@ test("a routing failure consumes the prompt without silently sending it to norma
   }
 });
 
-test("a skip sends with followUp delivery so a concurrently starting stream cannot drop it", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    await h.command("ultracode", "skip fix the readme");
-    expect(h.userMessages).toEqual(["fix the readme"]);
-    expect(h.sendOptions).toEqual([{ deliverAs: "followUp" }]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("a skip waits out a concurrently submitted prompt before sending exactly once", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    expect(await h.input("what does the capacity module do?")).toEqual({ action: "continue" });
-    await h.agentStart();
-    const firstAt = Date.now();
-    const skipping = h.command("ultracode", "skip fix the readme");
-    // Land the second input late in the first quiet window: only a refreshed
-    // deadline (not the first input's) can hold the send past it.
-    await sleep(200);
-    const foreignAt = Date.now();
-    expect(await h.input("how does the journal lease work")).toEqual({ action: "continue" });
-    await h.agentStart();
-    await skipping;
-    expect(Date.now() - foreignAt).toBeGreaterThanOrEqual(200);
-    expect(Date.now() - firstAt).toBeGreaterThanOrEqual(400);
-    expect(h.userMessages).toEqual(["fix the readme"]);
-    expect(h.sendOptions).toEqual([{ deliverAs: "followUp" }]);
-  } finally {
-    await f.close();
-  }
-});
-
 test("a coordinated second imperative asks before either route starts", {
   timeout: 20_000,
 }, async () => {
@@ -640,123 +784,6 @@ test("a coordinated second imperative asks before either route starts", {
     expect(f.plannerRequests()).toBe(0);
     expect(f.codingRequests()).toBe(0);
     expect(h.userMessages).toEqual([]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("a skip waits for a held foreign preflight to start its run before sending", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    h.holdSelect();
-    const foreign = h.input(AMBIGUOUS);
-    const skipping = h.command("ultracode", "skip fix the readme");
-    await sleep(400);
-    expect(h.userMessages).toEqual([]);
-    h.resolveSelect("Use normal Pi");
-    expect(await foreign).toEqual({ action: "continue" });
-    await h.agentStart();
-    await skipping;
-    expect(h.userMessages).toEqual(["fix the readme"]);
-    expect(h.sendOptions).toEqual([{ deliverAs: "followUp" }]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("a queued streaming prompt does not block a later skip", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    expect(
-      await h.input("how does the journal lease work", { streamingBehavior: "followUp" }),
-    ).toEqual({ action: "continue" });
-    const startedAt = Date.now();
-    await h.command("ultracode", "skip fix the readme");
-    // The never-counted streaming prompt must not hold the skip for the 2s
-    // leaked-count escape either.
-    expect(Date.now() - startedAt).toBeLessThan(2000);
-    expect(h.userMessages).toEqual(["fix the readme"]);
-    expect(h.sendOptions).toEqual([{ deliverAs: "followUp" }]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("a settled run drains leaked foreign preflight counts", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    expect(await h.input("how does the journal lease work")).toEqual({ action: "continue" });
-    await h.agentSettled();
-    const startedAt = Date.now();
-    await h.command("ultracode", "skip fix the readme");
-    expect(Date.now() - startedAt).toBeLessThan(2000);
-    expect(h.userMessages).toEqual(["fix the readme"]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("a skip is not blocked forever by a foreign count resolved without a run", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    // Counted, then resolved without agent_start or agent_settled (as when a
-    // later hook handles the submission while idle): the bounded escape in
-    // sendNormalPi must eventually release the skip, exactly once.
-    expect(await h.input("how does the journal lease work")).toEqual({ action: "continue" });
-    const startedAt = Date.now();
-    await h.command("ultracode", "skip fix the readme");
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(2000);
-    expect(Date.now() - startedAt).toBeLessThan(6000);
-    expect(h.userMessages).toEqual(["fix the readme"]);
-    expect(h.sendOptions).toEqual([{ deliverAs: "followUp" }]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("a skip during compaction waits for idle and is sent exactly once", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory, { compactingChecks: 2 });
-    await h.sessionStart();
-    await h.command("ultracode", "skip fix the readme");
-    expect(h.userMessages).toEqual(["fix the readme"]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("skip preserves the request text verbatim, including internal whitespace", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    const h = host(f.directory);
-    await h.sessionStart();
-    await h.command("ultracode", "skip fix  the   spacing\nplease");
-    expect(h.userMessages).toEqual(["fix  the   spacing\nplease"]);
   } finally {
     await f.close();
   }
@@ -826,23 +853,6 @@ test("the consent display encodes resultRefs keys unambiguously", {
   }
 });
 
-test("choosing normal Pi after a post-dispatch failure resubmits the original exactly once", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture({ destroyCoding: true });
-  try {
-    const h = host(f.directory, { selectAnswers: ["Approve workflow", "Use normal Pi"] });
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    expect(await h.input(SUBSTANTIVE)).toEqual({ action: "handled" });
-    await until(async () => (h.userMessages.length === 1 ? true : undefined));
-    expect(h.userMessages).toEqual([SUBSTANTIVE]);
-    expect(f.codingRequests()).toBe(1);
-  } finally {
-    await f.close();
-  }
-});
-
 test("watchRun does not offer normal Pi or inject old prompts after switching sessions", {
   timeout: 20_000,
 }, async () => {
@@ -860,35 +870,6 @@ test("watchRun does not offer normal Pi or inject old prompts after switching se
     await sleep(600);
     expect(h.selects).toHaveLength(1);
     expect(h.userMessages).toEqual([]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("sendNormalPi recognizes own resubmission across async earlier input hooks without leaking preflight count", {
-  timeout: 20_000,
-}, async () => {
-  const f = await fixture();
-  try {
-    let h;
-    h = host(f.directory, {
-      onSendUserMessage(content) {
-        // Simulate an async earlier extension input hook delaying delivery after sendUserMessage returns.
-        setTimeout(() => {
-          void h.input(content, { source: "extension" });
-        }, 40);
-      },
-    });
-    await h.sessionStart();
-    await h.command("ultracode", "on");
-    await h.command("ultracode", "skip first skipped request");
-    await sleep(300);
-    const secondStart = Date.now();
-    await h.command("ultracode", "skip second skipped request");
-    // If the first async extension input leaked a foreignPreflights count, the second skip
-    // would have stalled for the >2,000ms leak-reset window before sending.
-    expect(Date.now() - secondStart).toBeLessThan(800);
-    expect(h.userMessages).toEqual(["first skipped request", "second skipped request"]);
   } finally {
     await f.close();
   }

@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
 import path from "node:path";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { parseArgs } from "@earendil-works/pi-coding-agent";
 import {
   BUILTIN_TOOL_NAMES,
@@ -51,6 +52,7 @@ export function plannerPrompt(
   inputs: Record<string, unknown>,
   profiles: readonly string[],
   maxSteps: number = MAX_PLAN_STEPS,
+  imageCount?: number,
 ): string {
   return [
     `Convert the workflow instructions into a plan of 1-${maxSteps} steps.`,
@@ -60,6 +62,7 @@ export function plannerPrompt(
     `settings is optional; include only cwd and/or tools when a step needs them. Tool names must come from: ${BUILTIN_TOOL_NAMES.join(", ")}.`,
     "outputSchema and resultRefs are optional; include resultRefs only to reference results of steps this step depends on.",
     "Include no other keys, fields, or prose.",
+    ...(imageCount ? ["Use the attached images as context. Every step will receive them."] : []),
     "",
     `Inputs: ${JSON.stringify(inputs)}`,
     "Instructions:",
@@ -82,6 +85,7 @@ export async function planWithPlanner(
   resultLimit: number,
   maxSteps: number,
   signal: AbortSignal,
+  images?: ImageContent[],
 ): Promise<PlanSteps> {
   const plannerArgs = plannerArgsWithNoTools(planner.profile.args);
   if (plannerArgs === undefined)
@@ -105,13 +109,14 @@ export async function planWithPlanner(
       env: planner.profile.env ?? process.env,
       cliPath: path.resolve(profileBase, planner.profile.cliPath ?? defaultCliPath),
     },
-    plannerPrompt(instructions, inputs, Object.keys(profiles), maxSteps),
+    plannerPrompt(instructions, inputs, Object.keys(profiles), maxSteps, images?.length),
     planner.deadlineMs,
     signal,
     () => {},
     undefined,
     abortGraceMs,
     resultLimit,
+    images,
   );
   const attemptFailure = (reason: string, message: string, details?: Record<string, unknown>) =>
     plannerFailure(reason, message, { attemptState: outcome.kind, ...details });

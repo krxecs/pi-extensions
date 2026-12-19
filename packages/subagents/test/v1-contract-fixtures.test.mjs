@@ -43,6 +43,7 @@ import { RUN_ERROR_CODES } from "../src/transport.ts";
 import { RESULT_LIMIT_DEFAULT_BYTES, STEP_DEADLINE_DEFAULT_MS } from "../src/workflow.ts";
 import { removeDirectory } from "./cleanup.mjs";
 import { differentialFixture as reference } from "./differential.mjs";
+import { savedDefinition, writeSavedDefinition } from "./saved-definitions.mjs";
 
 const fixtureDir = path.dirname(fileURLToPath(import.meta.url));
 const v1 = JSON.parse(readFileSync(path.join(fixtureDir, "fixtures", "v1-contract.json"), "utf8"));
@@ -409,19 +410,201 @@ test("workflow tool/command positive and negative v1 fixtures enforce schema and
   }
 });
 
+test("output contract schemas in v1-contract.json validate live records, run events, and workflow replies", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "v1-output-contracts-"));
+  const cliPath = path.join(dir, "child.cjs");
+  await writeFile(
+    cliPath,
+    `
+    const { createInterface } = require('node:readline');
+    const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+    createInterface({ input: process.stdin }).on('line', (line) => {
+      const req = JSON.parse(line);
+      send({
+        type: 'response',
+        id: req.id,
+        command: req.type,
+        success: true,
+        data: req.type === 'prompt' ? { disposition: 'started' } : {},
+      });
+      if (req.type !== 'prompt') return;
+      send({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '"DONE"' }] } });
+      send({ type: 'agent_settled' });
+    });
+  `,
+  );
+  const h = createBusHost({ profiles: { coding: { cwd: dir, cliPath } } });
+  h.ctx.cwd = dir;
+  await h.start();
+  const out = v1.outputContracts;
+  try {
+    await h.request({
+      version: 1,
+      requestId: "req-cap",
+      method: "capabilities",
+      params: {},
+    });
+    const capReply = h.replies().at(-1);
+    expect(Value.Check(out.parentEventBusResults.replySuccess, capReply)).toBe(true);
+    expect(Value.Check(out.parentEventBusResults.capabilities, capReply.result)).toBe(true);
+
+    await h.request({
+      version: 1,
+      requestId: "req-spawn",
+      method: "spawn",
+      params: { profile: "coding", prompt: "do work" },
+    });
+    const spawnReply = h.replies().at(-1);
+    expect(Value.Check(out.parentEventBusResults.replySuccess, spawnReply)).toBe(true);
+    expect(Value.Check(out.parentEventBusResults.spawn, spawnReply.result)).toBe(true);
+    expect(Value.Check(out.childRecord, spawnReply.result.record)).toBe(true);
+
+    await h.request({
+      version: 1,
+      requestId: "req-wait",
+      method: "wait",
+      params: { ids: [spawnReply.result.id], timeoutMs: 5000 },
+    });
+    const waitReply = h.replies().at(-1);
+    expect(Value.Check(out.parentEventBusResults.wait, waitReply.result)).toBe(true);
+    expect(Value.Check(out.childRecord, waitReply.result.records[0])).toBe(true);
+    expect(waitReply.result.records[0].outcome.kind).toBe("observed");
+
+    const updates = h.emitted
+      .filter(({ name }) => name === "multiagent:v1:run:update")
+      .map(({ value }) => value);
+    const terminals = h.emitted
+      .filter(({ name }) => name === "multiagent:v1:run:terminal")
+      .map(({ value }) => value);
+    expect(updates.length).toBeGreaterThan(0);
+    expect(terminals).toHaveLength(1);
+    for (const event of updates) {
+      expect(Value.Check(out.nativeRunEvents.runUpdate, event)).toBe(true);
+    }
+    expect(Value.Check(out.nativeRunEvents.runTerminal, terminals[0])).toBe(true);
+
+    await h.request({
+      version: 1,
+      requestId: "req-resume",
+      method: "resume",
+      params: { id: spawnReply.result.id, prompt: "more" },
+    });
+    expect(Value.Check(out.parentEventBusResults.resume, h.replies().at(-1).result)).toBe(true);
+
+    await h.request({
+      version: 1,
+      requestId: "req-list",
+      method: "listAgents",
+      params: {},
+    });
+    expect(Value.Check(out.parentEventBusResults.listAgents, h.replies().at(-1).result)).toBe(true);
+
+    await writeSavedDefinition(
+      dir,
+      savedDefinition({
+        name: "check",
+        prompt: "say DONE",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      }),
+    );
+    const workflowTool = h.tools.get("workflow");
+    const launchRes = await workflowTool.execute(
+      "wf-launch",
+      {
+        version: 1,
+        action: "launch",
+        params: { scope: "project", source: { kind: "saved", name: "check", inputs: {} } },
+      },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+    expect(Value.Check(out.workflowResults.envelopeSuccess, launchRes.details)).toBe(true);
+    expect(Value.Check(out.workflowResults.launch, launchRes.details.result)).toBe(true);
+
+    const runId = launchRes.details.result.id;
+    let statusRes;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      statusRes = await workflowTool.execute(
+        "wf-status",
+        { version: 1, action: "status", params: { id: runId } },
+        undefined,
+        undefined,
+        h.ctx,
+      );
+      if (statusRes.details.result.state === "completed") break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(Value.Check(out.workflowResults.envelopeSuccess, statusRes.details)).toBe(true);
+    expect(Value.Check(out.workflowResults.status, statusRes.details.result)).toBe(true);
+    expect(statusRes.details.result.steps[0].provenance.kind).toBe("observed");
+
+    const resultsRes = await workflowTool.execute(
+      "wf-results",
+      { version: 1, action: "results", params: { id: runId } },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+    expect(Value.Check(out.workflowResults.envelopeSuccess, resultsRes.details)).toBe(true);
+    expect(Value.Check(out.workflowResults.results, resultsRes.details.result)).toBe(true);
+    expect(resultsRes.details.result.items[0].provenance).toBe("observed");
+
+    const errRes = await workflowTool.execute(
+      "wf-err",
+      { version: 1, action: "status", params: { id: "00000000-0000-4000-8000-000000000099" } },
+      undefined,
+      undefined,
+      h.ctx,
+    );
+    expect(Value.Check(out.workflowResults.envelopeError, errRes.details)).toBe(true);
+    expect(Value.Check(out.error, errRes.details.error)).toBe(true);
+
+    // Negative output contract checks: extra keys, null optional fabrication, and leaked status results fail.
+    expect(Value.Check(out.childRecord, { ...waitReply.result.records[0], extra: true })).toBe(
+      false,
+    );
+    expect(Value.Check(out.nativeRunEvents.runTerminal, { ...terminals[0], progress: null })).toBe(
+      false,
+    );
+    expect(
+      Value.Check(out.workflowResults.status, {
+        ...statusRes.details.result,
+        steps: [{ ...statusRes.details.result.steps[0], result: "leaked" }],
+      }),
+    ).toBe(false);
+    expect(Value.Check(out.error, { code: "unknown_code", message: "bad" })).toBe(false);
+  } finally {
+    await h.shutdown();
+    await removeDirectory(dir);
+  }
+});
+
 test("release gate blocks on any skipped, failed, or missing core proof", () => {
   const packageRoot = path.resolve(fixtureDir, "..");
   const allPassing = {
     success: true,
     numPendingTests: 0,
     numTodoTests: 0,
-    testResults: CORE_EVIDENCE_SUITES.map(([file]) => ({
+    testResults: CORE_EVIDENCE_SUITES.map(([file, _description, requiredProofs]) => ({
       name: path.join(packageRoot, file),
       status: "passed",
-      assertionResults: [{ fullName: `${file} proof`, status: "passed" }],
+      assertionResults: requiredProofs.map((title) => ({
+        title,
+        fullName: title,
+        status: "passed",
+      })),
     })),
   };
   expect(evaluateVitestResults(allPassing, 0, packageRoot).releaseAllowed).toBe(true);
+
+  const withMissingProof = structuredClone(allPassing);
+  withMissingProof.testResults[0].assertionResults.pop();
+  const missingProofEval = evaluateVitestResults(withMissingProof, 0, packageRoot);
+  expect(missingProofEval.releaseAllowed).toBe(false);
+  expect(missingProofEval.skippedOrFailed.some((entry) => entry.status === "missing_proof")).toBe(
+    true,
+  );
 
   const withSkipped = structuredClone(allPassing);
   withSkipped.testResults[0].assertionResults.push({ fullName: "skipped core", status: "skipped" });

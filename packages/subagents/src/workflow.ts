@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import {
   CONFIG_DIR_NAME,
   type ExtensionContext,
@@ -145,6 +146,36 @@ type StepAttempt = {
   /** Frozen at launch resolution; present on multi-step journals only. */
   effectiveSettings?: WorkflowSettings;
 };
+export const MAX_WORKFLOW_IMAGES = 8;
+export const MAX_WORKFLOW_IMAGE_BYTES = 4 * 1024 * 1024;
+function snapshotImages(value: unknown): ImageContent[] | undefined {
+  if (value === undefined || (Array.isArray(value) && value.length === 0)) return undefined;
+  const invalid = () =>
+    new RunFailure("invalid_request", "Workflow image attachments are invalid or exceed the limit");
+  if (!Array.isArray(value) || value.length > MAX_WORKFLOW_IMAGES) throw invalid();
+  const images: ImageContent[] = [];
+  let bytes = value.length + 1; // Array brackets and commas.
+  for (const item of value) {
+    if (!isObjectLike(item) || Object.keys(item).length !== 3) throw invalid();
+    const { type, data, mimeType } = item;
+    if (
+      type !== "image" ||
+      typeof mimeType !== "string" ||
+      !/^image\/(?:png|jpe?g|gif|webp)$/.test(mimeType) ||
+      typeof data !== "string" ||
+      data.length === 0 ||
+      data.length > MAX_WORKFLOW_IMAGE_BYTES - bytes ||
+      data.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(data)
+    )
+      throw invalid();
+    const image: ImageContent = { type, data, mimeType };
+    bytes += data.length + Buffer.byteLength(JSON.stringify({ ...image, data: "" }));
+    if (bytes > MAX_WORKFLOW_IMAGE_BYTES) throw invalid();
+    images.push(image);
+  }
+  return images;
+}
 type WorkflowJournal = {
   version: 1;
   id: string;
@@ -159,6 +190,8 @@ type WorkflowJournal = {
   /** Run-level settings for single-step runs; multi-step journals carry per-attempt settings. */
   effectiveSettings?: WorkflowSettings;
   attempts: StepAttempt[];
+  /** Private session-routing attachment snapshot; never exposed in status or consent. */
+  images?: ImageContent[];
   /** Legacy single-attempt shape; readable by load() for migration, never written again. */
   attempt?: StepAttempt;
   createdAt: string;
@@ -668,6 +701,16 @@ async function load(
       throw new RunFailure("result_unavailable", "Workflow journal is invalid");
     if (!journal.attempts.every((attempt) => isAttemptRecord(attempt)))
       throw new RunFailure("result_unavailable", "Workflow journal is invalid");
+    if (journal.images !== undefined) {
+      try {
+        journal.images = snapshotImages(journal.images);
+      } catch {
+        throw new RunFailure(
+          "result_unavailable",
+          "Workflow journal has invalid image attachments",
+        );
+      }
+    }
     if (
       journal.scope !== location.scope ||
       (location.scope === "project" && journal.origin.cwd !== location.originCwd)
@@ -858,7 +901,7 @@ export class WorkflowService {
   private closing = false;
   private planning = 0;
   private planningControllers = new Set<AbortController>();
-  /** Reservations held through planning until the run is registered as active. */
+  /** Reservations held during launch or continuation before the run is registered as active. */
   private launching = 0;
   constructor(
     private profiles: Record<string, Profile>,
@@ -886,8 +929,8 @@ export class WorkflowService {
     // result limit must not make legitimately written journals unreadable: floor the cap
     // at the shipped-default bound.
     return Math.max(
-      (this.maxSteps + 2) * this.resultLimitBytes,
-      (MAX_PLAN_STEPS + 2) * RESULT_LIMIT_DEFAULT_BYTES,
+      (this.maxSteps + 2) * this.resultLimitBytes + MAX_WORKFLOW_IMAGE_BYTES,
+      (MAX_PLAN_STEPS + 2) * RESULT_LIMIT_DEFAULT_BYTES + MAX_WORKFLOW_IMAGE_BYTES,
     );
   }
 
@@ -972,6 +1015,7 @@ export class WorkflowService {
         "Workflow run is still active; stop it before continuing",
       );
     const lease = await acquire(location.root, id);
+    let executing = false;
     try {
       const journal = await load(location, id, this.journalByteLimit());
       if (unfinished(journal)) {
@@ -1010,8 +1054,6 @@ export class WorkflowService {
         }
         return statusOf(journal);
       }
-      if (this.active.size + this.launching >= this.activeRuns)
-        throw new RunFailure("capacity_exceeded", "Workflow runs are at capacity");
       // Revalidate the trusted workspace and profile for every step at takeover, before
       // any dispatch: a profile that vanished or a workspace that moved rejects the run.
       const base =
@@ -1077,21 +1119,24 @@ export class WorkflowService {
         done: Promise.resolve(),
         resumed: true,
       };
-      this.active.set(id, active);
+      if (this.active.size + this.launching >= this.activeRuns)
+        throw new RunFailure("capacity_exceeded", "Workflow runs are at capacity");
+      this.launching++;
       try {
+        // Do not let stop or shutdown start a journal write until activation has
+        // finished and execute() owns the lease. Reserve capacity without publishing.
         await persist(lease, journal);
         this.assertNotClosing();
-      } catch (error) {
-        this.active.delete(id);
-        throw error;
+        this.active.set(id, active);
+        active.done = this.execute(active);
+        executing = true;
+        void active.done.catch(() => {});
+        return statusOf(journal);
+      } finally {
+        this.launching--;
       }
-      active.done = this.execute(active);
-      void active.done.catch(() => {});
-      return statusOf(journal);
     } finally {
-      // The lease is only released here when execute() never took ownership; a run that
-      // started owns its lease until its drivers finish.
-      if (!this.active.has(id)) await release(lease).catch(() => {});
+      if (!executing) await release(lease).catch(() => {});
     }
   }
 
@@ -1207,8 +1252,10 @@ export class WorkflowService {
     signal: AbortSignal | undefined,
     planningAccess: PlanningAccess,
     consent?: ConsentPrompt,
+    attachments?: ImageContent[],
   ) {
     const { scope, source, settings: runSettings } = structuredClone(request);
+    const images = snapshotImages(attachments);
     // Authorize the scope and validate caller-controlled inputs and settings before any model
     // call; instruction sources plan only after this passes.
     assertProjectTrusted(ctx, scope);
@@ -1223,7 +1270,7 @@ export class WorkflowService {
           "unsupported_capability",
           "Workflow planning is available only through /ultracode",
         );
-      return this.plan(instructions, inputs, ctx, scope, signal);
+      return this.plan(instructions, inputs, ctx, scope, signal, images);
     };
     // Fail fast on the active-run cap before definition lookup or planning work. The check
     // and the reservation are synchronous, so concurrent launches cannot double-book.
@@ -1410,6 +1457,7 @@ export class WorkflowService {
         // Single-step journals keep the run-level settings shape; multi-step journals carry
         // per-attempt settings frozen at this resolution instead.
         ...(singleStepSettings !== undefined ? { effectiveSettings: singleStepSettings } : {}),
+        ...(images ? { images } : {}),
         attempts: steps.map((step) => ({
           id: randomUUID(),
           stepId: step.id,
@@ -1472,6 +1520,7 @@ export class WorkflowService {
     ctx: ExtensionContext,
     scope: Scope,
     signal?: AbortSignal,
+    images?: ImageContent[],
   ): Promise<PlanSteps> {
     if (!this.planner)
       throw new RunFailure(
@@ -1500,6 +1549,7 @@ export class WorkflowService {
         this.resultLimitBytes,
         this.maxSteps,
         controller.signal,
+        images,
       );
       // A planner reply that lands after shutdown cannot start a run.
       this.assertNotClosing();
@@ -1671,6 +1721,7 @@ export class WorkflowService {
           undefined,
           this.abortGraceMs,
           this.resultLimitBytes,
+          active.journal.images,
         ).catch(
           (): Outcome => ({
             kind: "uncertain",
@@ -1997,17 +2048,23 @@ export class WorkflowService {
   }
 
   private async stop(active: Active) {
-    await serialize(active, async () => {
-      if (active.finished || active.journal.state !== "active") return;
-      active.journal.state = "stopping";
-      cancelCommitted(active.journal);
-      await persist(active.lease, active.journal);
-      // Abort every step controller inside the serialization: running children take the
-      // transport abort, and parked capacity waits wake and exit as halted.
-      for (const controller of active.controllers.values()) controller.abort();
-      this.notifyWake(active);
-    });
-    await active.done;
+    try {
+      await serialize(active, async () => {
+        if (active.finished || active.journal.state !== "active") return;
+        active.journal.state = "stopping";
+        cancelCommitted(active.journal);
+        try {
+          await persist(active.lease, active.journal);
+        } finally {
+          // Request cancellation even if the stopping state could not be persisted.
+          for (const controller of active.controllers.values()) controller.abort();
+          this.notifyWake(active);
+        }
+      });
+    } finally {
+      // The driver retains its lease until all child work has settled, including on error.
+      await active.done;
+    }
     return statusOf(active.journal);
   }
 
@@ -2070,7 +2127,13 @@ export class WorkflowService {
   async shutdown() {
     this.closing = true;
     for (const controller of this.planningControllers) controller.abort();
-    await Promise.allSettled([...this.active.values()].map((active) => this.stop(active)));
+    const results = await Promise.allSettled(
+      [...this.active.values()].map((active) => this.stop(active)),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (errors.length) throw new AggregateError(errors, "Workflow shutdown failed");
   }
 
   async action(
@@ -2080,11 +2143,12 @@ export class WorkflowService {
     signal: AbortSignal | undefined,
     planningAccess: PlanningAccess,
     consent?: ConsentPrompt,
+    images?: ImageContent[],
   ) {
     if (request.action === "launch")
       return success(
         "launch",
-        await this.launch(request.params, ctx, sessionId, signal, planningAccess, consent),
+        await this.launch(request.params, ctx, sessionId, signal, planningAccess, consent, images),
       );
     const { id } = request.params;
     if (!uuid.test(id)) throw new RunFailure("invalid_request", "Invalid workflow ID");
@@ -2147,9 +2211,17 @@ export class WorkflowService {
         });
       }
       case "stop": {
-        if (!unfinished(journal)) return success("stop", statusOf(journal));
+        // Even an interrupted snapshot can be undergoing continuation. Acquire the
+        // lease and reload unless this controller already owns the registered run.
         const active = this.active.get(id);
         if (active?.lease.root === location.root) return success("stop", await this.stop(active));
+        // A fully verified completed run cannot be resumed or recovered into more work.
+        // Avoid creating a permanent lease generation for this idempotent no-op.
+        if (
+          journal.state === "completed" &&
+          journal.plan.steps.every((step) => isVerified(currentAttempt(journal, step.id)?.state))
+        )
+          return success("stop", statusOf(journal));
         return success("stop", statusOf(await this.interruptOrStop(location, id)));
       }
       case "continue":

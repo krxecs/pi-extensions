@@ -14,12 +14,12 @@ Release status: **PASS (release unblocked)**
 
 ## Core proof evidence
 
-Totals: **253 passed**, **0 failed**, **0 skipped** across **17 core suites**.
+Totals: **255 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 
 | Suite | Passed | Failed | Skipped | Coverage |
 | --- | ---: | ---: | ---: | --- |
 | `test/object.test.mjs` | 3 | 0 | 0 | JSON and schema nesting boundary unit proofs |
-| `test/v1-contract-fixtures.test.mjs` | 7 | 0 | 0 | Machine-readable v1 snapshot and positive/negative fixtures |
+| `test/v1-contract-fixtures.test.mjs` | 8 | 0 | 0 | Machine-readable v1 snapshot and positive/negative fixtures |
 | `test/direct-contract.test.mjs` | 14 | 0 | 0 | Direct v1 event bus, typed facade, tool shapes, and channel absence |
 | `test/reference-differential.test.mjs` | 5 | 0 | 0 | Pinned @gotgenes/pi-subagents 25.0.5 differential traces and schemas |
 | `test/rpc-baseline.test.mjs` | 8 | 0 | 0 | Real Pi 1.7.0 RPC startup, correlation, and settlement baseline |
@@ -28,11 +28,11 @@ Totals: **253 passed**, **0 failed**, **0 skipped** across **17 core suites**.
 | `test/saved-workflow.test.mjs` | 9 | 0 | 0 | Saved definitions, frozen snapshots, deny-wins tool policy, and pre-dispatch rejection |
 | `test/planner-workflow.test.mjs` | 14 | 0 | 0 | Bounded instruction planner, one-off and saved instructions, and pre-dispatch failures |
 | `test/dependent-steps.test.mjs` | 26 | 0 | 0 | Workflow DAG fan-out/join, provenance, shared slots, and capacity expiry |
-| `test/continuation.test.mjs` | 18 | 0 | 0 | Cross-controller lease fencing, scope isolation, human recovery, and takeover |
+| `test/continuation.test.mjs` | 25 | 0 | 0 | Cross-controller lease fencing, scope isolation, human recovery, and takeover |
 | `test/journal-quota.test.mjs` | 6 | 0 | 0 | Durable workflow journal quota, result headroom, and terminal-only pruning |
 | `test/bounds-and-load.test.mjs` | 8 | 0 | 0 | Numeric defaults, override bounds, aggregate simultaneous load, and config-shift takeover |
 | `test/ultracode.test.mjs` | 23 | 0 | 0 | /ultracode command parsing, launches, and planner/runner bounds |
-| `test/session-routing.test.mjs` | 32 | 0 | 0 | Session-local /ultracode routing, consent checkpoint, and explicit normal-Pi choice |
+| `test/session-routing.test.mjs` | 26 | 0 | 0 | Session-local /ultracode routing, consent checkpoint, image preservation, and no fallback |
 | `test/ultracode.pi.integration.test.mjs` | 10 | 0 | 0 | Real Pi 1.7.0 interactive TUI/PTY routing and command integration |
 | `test/pack-smoke.test.mjs` | 1 | 0 | 0 | Packed @pixt/subagents tarball install, TS/ESM consumer, and real Pi 1.7.0 load |
 

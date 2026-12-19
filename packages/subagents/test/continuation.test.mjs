@@ -120,7 +120,11 @@ function host(fixtureDirectory, config = {}, ctxOverrides = {}) {
         ...context(),
         ui: {
           notify: (message) => {
-            notification = JSON.parse(message);
+            try {
+              notification = JSON.parse(message);
+            } catch {
+              notification = message;
+            }
           },
         },
       });
@@ -145,7 +149,7 @@ const STAMP = "2026-12-12T00:00:00.000Z";
 /** Seeds an interrupted journal on disk and returns its run id. */
 async function seedJournal(
   directory,
-  { id, state, steps, attempts, settings: settingsOverride, cwdRequest },
+  { id, state, steps, attempts, settings: settingsOverride, cwdRequest, images },
 ) {
   const root = await realpath(directory);
   const workflowsDir = path.join(root, ".pixt", "workflows");
@@ -178,6 +182,7 @@ async function seedJournal(
       inputSchema: { type: "object", properties: {} },
       steps,
     },
+    images,
     attempts: attempts.map((attempt) => ({ ...attempt, effectiveSettings: settings })),
     createdAt: STAMP,
     updatedAt: STAMP,
@@ -185,6 +190,25 @@ async function seedJournal(
   await writeFile(path.join(workflowsDir, `${id}.json`), JSON.stringify(journal));
   return { root, workflowsDir, journal };
 }
+
+test("repeated stops of a completed workflow do not accumulate lease files", async () => {
+  const f = await fixture();
+  try {
+    const id = "a0ed1ae3-aa69-4a6f-8278-1755700a5074";
+    const { workflowsDir } = await seedJournal(f.directory, {
+      id,
+      state: "completed",
+      steps: [step("a", "finished")],
+      attempts: [{ id: "attempt-a", stepId: "a", state: "succeeded_observed", generation: 1 }],
+    });
+    const controller = host(f.directory);
+    const stop = { version: 1, action: "stop", params: { id } };
+    for (let i = 0; i < 3; i++) expect((await controller.call(stop)).details.ok).toBe(true);
+    expect((await readdir(workflowsDir)).filter((name) => name.includes(".lease."))).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
 
 const continueRequest = (id) => ({ version: 1, action: "continue", params: { id } });
 const statusRequest = (id) => ({ version: 1, action: "status", params: { id } });
@@ -825,15 +849,18 @@ test("continue reports uncertain attempts as pending human-decision controls wit
   }
 });
 
-test("continue redispatches pending steps of an interrupted run and reuses verified outputs", {
+test("continue dispatches pending work with frozen images and reuses verified outputs", {
   timeout: 20000,
 }, async () => {
   const f = await fixture({ routes: { b: { content: "RESULT_B" } } });
   try {
     const id = "5c1d9a2e-4b6f-4a3c-8d2e-1f0a9b8c7d6e";
+    const data =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     await seedJournal(f.directory, {
       id,
       state: "interrupted",
+      images: [{ type: "image", data, mimeType: "image/png" }],
       steps: [
         step("a", "first"),
         step("b", "consume XYZQ", { dependsOn: ["a"], resultRefs: [{ stepId: "a" }] }),
@@ -865,6 +892,12 @@ test("continue redispatches pending steps of an interrupted run and reuses verif
     const prompt = promptText(f.bodies[0]);
     expect(prompt).toContain("consume XYZQ");
     expect(prompt).toContain('"value":"RESULT_A"');
+    expect(JSON.parse(f.bodies[0]).messages.at(-1).content).toContainEqual(
+      expect.objectContaining({
+        type: "image_url",
+        image_url: expect.objectContaining({ url: `data:image/png;base64,${data}` }),
+      }),
+    );
   } finally {
     await f.close();
   }
@@ -1012,21 +1045,43 @@ test("continue re-resolves a run-level cwd override recorded at launch", {
 const SUBAGENTS_EXT_URL = new URL("../dist/index.mjs", import.meta.url).href;
 
 const CONTROLLER_WORKER_SOURCE = `
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createInterface } from "node:readline";
 
 const crashWindow = process.env.CRASH_WINDOW;
-if (crashWindow) {
+const pauseWindow = process.env.PAUSE_WINDOW;
+const gates = new Map();
+function gate(name) {
+  if (!gates.has(name)) {
+    const reached = Promise.withResolvers();
+    const resumed = Promise.withResolvers();
+    gates.set(name, {
+      reached: reached.promise,
+      reach: reached.resolve,
+      resume: resumed.resolve,
+      async pause() {
+        reached.resolve();
+        await resumed.promise;
+      },
+    });
+  }
+  return gates.get(name);
+}
+if (crashWindow || pauseWindow) {
   const req = createRequire(import.meta.url);
   const fsp = req("node:fs/promises");
   const origRename = fsp.rename;
   let tripped = false;
   fsp.rename = async (src, dest) => {
-    if (!tripped && dest.endsWith(".json") && !dest.includes(".lease.")) {
+    if (dest.endsWith(".json") && !dest.includes(".lease.")) {
       const journal = JSON.parse(readFileSync(src, "utf8"));
+      if (!tripped && pauseWindow === "stop-failure" && journal.state === "stopping") {
+        tripped = true;
+        throw new Error("injected stopping journal failure");
+      }
       if (
-        crashWindow === "intent-before-dispatch" &&
+        !tripped && crashWindow === "intent-before-dispatch" &&
         journal.attempts?.some((a) => a.state === "running" && a.intentAt && !a.observation)
       ) {
         tripped = true;
@@ -1034,7 +1089,7 @@ if (crashWindow) {
         process.kill(process.pid, "SIGKILL");
       }
       if (
-        crashWindow === "observation-before-durable-write" &&
+        !tripped && crashWindow === "observation-before-durable-write" &&
         journal.attempts?.some(
           (a) => a.state === "succeeded_observed" && a.observation?.kind === "observed",
         )
@@ -1043,8 +1098,49 @@ if (crashWindow) {
         process.kill(process.pid, "SIGKILL");
       }
     }
-    return origRename(src, dest);
+    const result = await origRename(src, dest);
+    if (pauseWindow === "after-activation" && !tripped && dest.endsWith(".json") && !dest.includes(".lease.")) {
+      tripped = true;
+      await gate("activation").pause();
+    }
+    return result;
   };
+  if (pauseWindow) {
+    const origAccess = fsp.access;
+    let persistenceChecks = 0;
+    fsp.access = async (file, ...args) => {
+      try {
+        return await origAccess(file, ...args);
+      } catch (error) {
+        // Hold the last lease check's ENOENT result after the filesystem answers,
+        // but before the caller can write the journal or start the child.
+        if (error.code === "ENOENT" && file.endsWith(".lease.2")) {
+          if (pauseWindow === "persistence") {
+            // This worker only continues a seeded interrupted run and handles shutdown.
+            const name = ["activation", "stopping"][persistenceChecks++];
+            if (name) await gate(name).pause();
+          } else if (pauseWindow === "dispatch" && !tripped) {
+            const journalPath = file.replace(/\\.lease\\.2$/, ".json");
+            const journal = existsSync(journalPath) && JSON.parse(readFileSync(journalPath, "utf8"));
+            if (journal && journal.attempts.some((attempt) => attempt.state === "running" && attempt.intentAt)) {
+              tripped = true;
+              await gate("dispatch").pause();
+            }
+          }
+        }
+        throw error;
+      }
+    };
+  }
+  if (pauseWindow === "dispatch" || pauseWindow === "stop-failure") {
+    const abort = AbortController.prototype.abort;
+    AbortController.prototype.abort = function (...args) {
+      const result = abort.apply(this, args);
+      // Workflow stop aborts the step only after its cancellation write is durable.
+      if (tripped) gate("aborted").reach();
+      return result;
+    };
+  }
   syncBuiltinESMExports();
 }
 
@@ -1054,20 +1150,27 @@ const agentDir = process.env.AGENT_DIR;
 const sessionId = process.env.SESSION_ID ?? "controller-session";
 const tools = new Map();
 const commands = new Map();
+const handlers = new Map();
 const entries = [];
 const profile = {
   cwd: directory,
   env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
   args: ["--provider", "smoke", "--model", "smoke-model"],
 };
-createSubagentsExtension({ profiles: { coding: profile }, abortGraceMs: 300 })({
+createSubagentsExtension({
+  profiles: { coding: profile },
+  ultracodePlannerProfile: "coding",
+  abortGraceMs: 300,
+})({
   registerTool(tool) {
     tools.set(tool.name, tool);
   },
   registerCommand(name, command) {
     commands.set(name, command);
   },
-  on() {},
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
   events: { on() {}, emit() {} },
 });
 const context = () => ({
@@ -1090,14 +1193,41 @@ rl.on("line", async (line) => {
     let result;
     if (op === "call") {
       result = await tools.get("workflow").execute("call", payload, undefined, undefined, context());
+    } else if (op === "sessionStart") {
+      await handlers.get("session_start")?.({}, context());
+    } else if (op === "input") {
+      const notifications = [];
+      const ui = {
+        notify: (message) => {
+          notifications.push(message);
+        },
+        select: async () => "Approve workflow",
+        setStatus: () => {},
+      };
+      const outcome = await handlers.get("input")(
+        { type: "input", text: payload.text, images: payload.images, source: "interactive" },
+        { ...context(), hasUI: true, ui },
+      );
+      result = { outcome, notifications };
+    } else if (op === "shutdown") {
+      await handlers.get("session_shutdown")();
+    } else if (op === "wait") {
+      await gate(payload).reached;
+    } else if (op === "resume") {
+      gate(payload).resume();
     } else if (op === "command") {
       let notification;
       await commands.get(payload.name).handler(payload.text, {
         ...context(),
         ui: {
           notify: (message) => {
-            notification = JSON.parse(message);
+            try {
+              notification = JSON.parse(message);
+            } catch {
+              notification = message;
+            }
           },
+          setStatus: () => {},
         },
       });
       result = notification;
@@ -1115,7 +1245,11 @@ rl.on("line", async (line) => {
 });
 `;
 
-async function spawnController(directory, agentDir, { sessionId = "parent-1", crashWindow } = {}) {
+async function spawnController(
+  directory,
+  agentDir,
+  { sessionId = "parent-1", crashWindow, pauseWindow } = {},
+) {
   const workerPath = path.join(
     directory,
     `controller-${sessionId}-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`,
@@ -1130,6 +1264,7 @@ async function spawnController(directory, agentDir, { sessionId = "parent-1", cr
       AGENT_DIR: agentDir,
       SESSION_ID: sessionId,
       ...(crashWindow ? { CRASH_WINDOW: crashWindow } : {}),
+      ...(pauseWindow ? { PAUSE_WINDOW: pauseWindow } : {}),
     },
   });
   let seq = 0;
@@ -1168,7 +1303,12 @@ async function spawnController(directory, agentDir, { sessionId = "parent-1", cr
     pid: child.pid,
     exitPromise,
     call: (input) => send("call", input),
+    sessionStart: () => send("sessionStart"),
+    input: (text, images) => send("input", { text, images }),
     command: (name, text) => send("command", { name, text }),
+    shutdown: () => send("shutdown"),
+    wait: (name) => send("wait", name),
+    resume: (name) => send("resume", name),
     async crash() {
       if (!exited) child.kill("SIGKILL");
       return exitPromise;
@@ -1181,6 +1321,186 @@ async function spawnController(directory, agentDir, { sessionId = "parent-1", cr
     },
   };
 }
+
+test.each([
+  ["persistence", "interrupted"],
+  ["after-activation", "active"],
+])(
+  "stop refuses while continuation owns the lease with journal %s",
+  {
+    timeout: 20000,
+  },
+  async (pauseWindow, state) => {
+    const f = await fixture();
+    const id = "a0ed1ae3-aa69-4a6f-8278-1755700a5073";
+    let old;
+    try {
+      const { workflowsDir } = await seedJournal(f.directory, {
+        id,
+        state: "interrupted",
+        steps: [step("a", "resumed step")],
+        attempts: [{ id: "attempt-a", stepId: "a", state: "pending", generation: 1 }],
+      });
+      old = await spawnController(f.directory, f.agentDir, { pauseWindow });
+      const contender = host(f.directory);
+      const resuming = old.call(continueRequest(id));
+      await old.wait("activation");
+      const snapshot = () => readFile(path.join(workflowsDir, `${id}.json`), "utf8");
+      const before = await snapshot();
+      expect(JSON.parse(before).state).toBe(state);
+      const stop = { version: 1, action: "stop", params: { id } };
+      for (const caller of [old, contender]) {
+        expect((await caller.call(stop)).details).toMatchObject({
+          ok: false,
+          error: { code: "lease_conflict" },
+        });
+      }
+      expect(await snapshot()).toBe(before);
+      expect(f.requests()).toBe(0);
+      await old.resume("activation");
+      if (pauseWindow === "persistence") await old.resume("stopping");
+      expect((await resuming).details.ok).toBe(true);
+      expect((await settledStatus(contender, id)).state).toBe("completed");
+      expect(f.requests()).toBe(1);
+    } finally {
+      await old?.close();
+      await f.close();
+    }
+  },
+);
+
+test("shutdown requests cancellation even when its stopping journal write fails", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture({ routes: { blocked: {} } });
+  const release = f.gate("blocked");
+  let controller;
+  try {
+    const id = "a0ed1ae3-aa69-4a6f-8278-1755700a5075";
+    await seedJournal(f.directory, {
+      id,
+      state: "interrupted",
+      steps: [step("a", "[route:blocked]")],
+      attempts: [{ id: "attempt-a", stepId: "a", state: "pending", generation: 1 }],
+    });
+    controller = await spawnController(f.directory, f.agentDir, { pauseWindow: "stop-failure" });
+    expect((await controller.call(continueRequest(id))).details.ok).toBe(true);
+    expect(await until(() => f.requests() > 0)).toBe(true);
+    const shutdown = controller.shutdown().then(
+      () => undefined,
+      (error) => error,
+    );
+    const aborted = await Promise.race([
+      controller.wait("aborted").then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+    ]);
+    expect(aborted).toBe(true);
+    expect((await shutdown)?.message).toContain("Workflow shutdown failed");
+  } finally {
+    release();
+    await controller?.close();
+    await f.close();
+  }
+});
+
+test("shutdown cannot release a continuation lease while a checked journal write is paused", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  const id = "a0ed1ae3-aa69-4a6f-8278-1755700a5072";
+  let old;
+  try {
+    const { workflowsDir } = await seedJournal(f.directory, {
+      id,
+      state: "interrupted",
+      steps: [step("a", "resumed step")],
+      attempts: [{ id: "attempt-a", stepId: "a", state: "pending", generation: 1 }],
+    });
+    const snapshot = async () => JSON.parse(await readFile(path.join(workflowsDir, `${id}.json`)));
+    old = await spawnController(f.directory, f.agentDir, { pauseWindow: "persistence" });
+    const contender = host(f.directory);
+    const resuming = old.call(continueRequest(id));
+    await old.wait("activation");
+
+    const shutdown = old.shutdown();
+    const concurrentStop = await Promise.race([
+      old.wait("stopping").then(() => true),
+      shutdown.then(() => false),
+    ]);
+    // If shutdown found the half-initialized run, let activation fail on shutdown
+    // while the cancellation write is still parked past its lease check.
+    if (concurrentStop) {
+      await old.resume("activation");
+      await resuming;
+    }
+    // Cross-controller stop takes the mutation lease without dispatching a child.
+    const stop = { version: 1, action: "stop", params: { id } };
+    // Before activation commits, the interrupted status would make stop a no-op.
+    const refused = concurrentStop
+      ? await contender.call(stop)
+      : await contender.call(continueRequest(id));
+    const afterAttempt = await snapshot();
+
+    await old.resume(concurrentStop ? "stopping" : "activation");
+    expect((await resuming).details).toMatchObject({ ok: false, error: { code: "invalid_state" } });
+    await shutdown;
+    const afterResume = await snapshot();
+    expect({
+      takeover: refused.details.error?.code ?? refused.details.result?.state,
+      afterAttempt: afterAttempt.attempts[0].generation,
+      afterResume: afterResume.attempts[0].generation,
+    }).toEqual({ takeover: "lease_conflict", afterAttempt: 1, afterResume: 1 });
+    expect(f.requests()).toBe(0);
+
+    expect((await contender.call(continueRequest(id))).details.ok).toBe(true);
+    expect((await settledStatus(contender, id)).state).toBe("completed");
+    expect(f.requests()).toBe(1);
+  } finally {
+    await old?.close();
+    await f.close();
+  }
+});
+
+test("shutdown retains the lease while a driver is paused at the dispatch fence", {
+  timeout: 20000,
+}, async () => {
+  const f = await fixture();
+  let old;
+  try {
+    await writeSavedDefinition(f.directory, savedDefinition({ prompt: "dispatch fence probe" }));
+    old = await spawnController(f.directory, f.agentDir, { pauseWindow: "dispatch" });
+    const contender = host(f.directory);
+    const launched = await old.call({
+      version: 1,
+      action: "launch",
+      params: { scope: "project", source: { kind: "saved", name: "only", inputs: {} } },
+    });
+    expect(launched.details.ok).toBe(true);
+    const { id } = launched.details.result;
+    await old.wait("dispatch");
+    const shutdown = old.shutdown();
+    await old.wait("aborted");
+    expect((await contender.call(statusRequest(id))).details.result.state).toBe("stopping");
+    expect(f.requests()).toBe(0);
+    expect((await contender.call(continueRequest(id))).details).toMatchObject({
+      ok: false,
+      error: { code: "lease_conflict" },
+    });
+    await old.resume("dispatch");
+    await shutdown;
+    expect((await contender.call(continueRequest(id))).details).toMatchObject({
+      ok: true,
+      result: { state: "stopped" },
+    });
+    expect(
+      await readFile(path.join(f.directory, ".pixt", "workflows", `${id}.lease.2`), "utf8"),
+    ).toBe(String(process.pid));
+    expect(f.requests()).toBe(0);
+  } finally {
+    await old?.close();
+    await f.close();
+  }
+});
 
 async function waitForStaleCrashJournal(directory) {
   return until(async () => {
@@ -1411,5 +1731,90 @@ test("real controller crashes at intent-before-dispatch, dispatch-before-observa
       await Promise.all(controllers.map((c) => c.close()));
       await f.close();
     }
+  }
+});
+
+test("continue preserves images across a real crash after an image-bearing session launch", {
+  timeout: 45_000,
+}, async () => {
+  const pngData =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  const image = { type: "image", data: pngData, mimeType: "image/png" };
+  const f = await fixture({
+    routes: {
+      planner: {
+        content: JSON.stringify({
+          steps: [
+            step("a", "[route:stepA] first"),
+            step("b", "[route:stepB] second", { dependsOn: ["a"], resultRefs: [{ stepId: "a" }] }),
+          ],
+        }),
+      },
+      stepA: { content: "A_OK" },
+      stepB: { content: "B_OK" },
+    },
+  });
+  const controllers = [];
+  let releaseA;
+  try {
+    releaseA = f.gate("stepA");
+    const c1 = await spawnController(f.directory, f.agentDir, { sessionId: "img-c1" });
+    controllers.push(c1);
+    await c1.sessionStart();
+    await c1.command("ultracode", "on");
+    const routed = await c1.input(
+      "[route:planner] implement a plugin system and then add workflow tests",
+      [image],
+    );
+    expect(routed.outcome).toEqual({ action: "handled" });
+    const launchMsg = routed.notifications.find((m) => m.includes('"action":"launch"'));
+    const { id } = JSON.parse(launchMsg).result;
+
+    // Wait for planner (request 0) and stepA dispatch (request 1), then crash c1 mid-stepA.
+    await until(() => f.requests() === 2);
+    await c1.crash();
+    releaseA();
+
+    const c2 = await spawnController(f.directory, f.agentDir, { sessionId: "img-c2" });
+    controllers.push(c2);
+    await c2.sessionStart();
+    const status = await c2.call(statusRequest(id));
+    expect(status.details.result.state).toBe("interrupted");
+    const attemptA = status.details.result.steps[0].attemptId;
+
+    const attested = await c2.command(
+      "workflow",
+      JSON.stringify({
+        version: 1,
+        action: "recover",
+        params: {
+          id,
+          stepId: "a",
+          attemptId: attemptA,
+          decision: "attest",
+          actor: "alice",
+          evidence: "stepA completed before controller crash",
+          result: "ATTESTED_A",
+        },
+      }),
+    );
+    expect(attested.ok).toBe(true);
+    const continued = await c2.call(continueRequest(id));
+    expect(continued.details.ok).toBe(true);
+    const settled = await settledStatus(c2, id);
+    expect(settled.state).toBe("completed");
+    expect(f.requests()).toBe(3);
+    for (const bodyIndex of [0, 1, 2]) {
+      expect(JSON.parse(f.bodies[bodyIndex]).messages.at(-1).content).toContainEqual(
+        expect.objectContaining({
+          type: "image_url",
+          image_url: expect.objectContaining({ url: `data:image/png;base64,${pngData}` }),
+        }),
+      );
+    }
+  } finally {
+    releaseA?.();
+    await Promise.all(controllers.map((c) => c.close()));
+    await f.close();
   }
 });

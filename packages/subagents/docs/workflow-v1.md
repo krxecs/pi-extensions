@@ -18,6 +18,14 @@ Versioned record contains id, scope, canonical project identity when relevant, o
 
 Configurable shipped defaults: **8** steps/plan; **2** parallel steps/run; **2** active workflow runs; **4** shared foreground/background child slots; **60 s** workflow capacity wait; **10 min** per-step deadline; **30 s** planner deadline; **30 s** cooperative abort grace; **1 MiB** serialized result/step; **100 MiB** durable journal quota. Strict JSON values are limited to **128 levels** of object/array nesting, with the root at level 1; supported schemas are limited to depth **64**, with the root schema at depth 0. Tests cover each accepted boundary and the first rejected level. Use binary MiB and monotonic deadlines. Document where overrides may tighten or raise each cap and a validated positive upper bound for every configurable value before implementation. Tests hit each exact boundary, one above it, aggregate simultaneous limits, expiry, and change of configuration between plan and dispatch. Direct calls reject when all four child slots are full; only workflow steps wait, without fairness or slot reservation. No hard money/token budget without transport-verifiable metering; report such measurements only if supported. Quota pressure with no terminal records rejects a new launch. Hosts override the shipped defaults through extension config: `maxSteps`, `stepDeadlineMs`, and `resultLimitBytes` join the existing `parallelSteps`, `activeRuns`, `childSlots`, `capacityWaitMs`, `plannerDeadlineMs`, `abortGraceMs`, and `journalQuotaBytes` keys, each validated within a positive upper bound at host construction. Launch admission against the journal quota also reserves each planned step's result-limit headroom, so the quota still holds after results are recorded.
 
+## Image attachments in session routing
+
+An otherwise eligible top-level interactive prompt can include up to 8 images and 4 MiB of serialized attachments. Questions, small edits, and image-only prompts stay in normal Pi. The planner receives the images before workflow approval. The approval screen shows the attachment count and explains that every step receives the same images in order.
+
+Approval stores the original attachments in the private workflow journal, which counts toward the journal quota. Continuation uses that snapshot. Workflow status and approval output omit the raw attachments, and the public launch and step schemas are unchanged. Neither session-triggered nor explicit requests offer a normal-Pi fallback choice on decline or failure, and nothing automatically replays the text and images.
+
+This preserves the attachments sent to Pi, not necessarily the bytes sent to the model. Each child's Pi settings and model control image normalization, blocking, and support. A text-only model may not see the images.
+
 ## Workflow integration fixtures
 
 The full matrix lives in issue #11; the workflow-relevant mandates:
@@ -30,7 +38,15 @@ Run them with real Pi 1.7.0 RPC processes, temporary projects, and harmless fake
 
 As of [PR #43](https://github.com/krxecs/pi-extensions/pull/43) (issue #24): saved-definition lookup (project precedence over user, fallback only on absence), saved-source launches, frozen journal fields (definition identity with sha256 of raw bytes, snapshot, inputs, plan), input validation with a 64 KiB serialized bound, single-step dispatch with workspace containment and pre-dispatch recheck. #25 adds one-off and instructions planning; #26 adds dependent-step execution and the per-run capacity caps; #27 adds continuation.
 
-#29 adds `/ultracode on|off|skip <request>` session-local routing: a new session starts off, only top-level interactive idle prompts are classified (questions/small edits stay in normal Pi, explicit multi-step/broad work is planned, the rest ask first), and a session-triggered launch must pass a consent checkpoint — after resolution, before journal or dispatch — that presents the frozen plan, effective settings, and enforceable limits. Decline is the typed `consent_declined` pre-dispatch failure; decline or launch failure offers normal Pi only as a separate choice, and `skip` resubmits exactly one request through normal Pi without changing the mode.
+#29 adds `/ultracode on|off` session-local routing: a new session starts off, only top-level interactive idle prompts are classified (questions/small edits/image-only prompts stay in normal Pi, explicit multi-step/broad work is planned, the rest ask first), and a session-triggered launch must pass a consent checkpoint — after resolution, before journal or dispatch — that presents the frozen plan, effective settings, and enforceable limits. Decline is the typed `consent_declined` pre-dispatch failure; neither session-triggered nor explicit requests offer a normal-Pi fallback choice or automatically replay on decline or failure.
+
+### Lease ownership
+
+A controller can acquire the next generation only after the previous owner process dies or writes its release marker. Lease generations do not expire. The lease check before a write or dispatch is not atomic with that operation. Safety depends on when the owner releases the lease.
+
+Startup recovery, inactive-run stop, human recovery, and pre-execution launch or continue paths finish their own journal writes before releasing. Continue reserves a run slot during activation but does not register the run for stop or shutdown until its initial journal write finishes. Once execution takes ownership, it waits for every step driver and the final serialized journal write before releasing. Stop and shutdown request cancellation through that same write queue and do not release the execution lease themselves.
+
+The continuation tests pause the controller after a successful lease check and attempt takeover through the normal workflow actions. They cover shutdown during continuation persistence and shutdown at the child dispatch fence. They do not model external edits to lease files or guarantee that an RPC child cannot have effects after its controller dies.
 
 Known gaps recorded here so they are not rediscovered:
 

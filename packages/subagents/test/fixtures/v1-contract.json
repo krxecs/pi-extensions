@@ -658,5 +658,514 @@
       "subagents:child:completed",
       "subagents:child:disposed"
     ]
+  },
+  "outputContracts": {
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_request",
+            "unsupported_version",
+            "unsupported_method",
+            "unsupported_capability",
+            "unknown_run",
+            "unauthorized",
+            "invalid_state",
+            "capacity_exceeded",
+            "capacity_wait_expired",
+            "deadline_exceeded",
+            "ui_blocked",
+            "startup_failed",
+            "transport_lost",
+            "lease_conflict",
+            "human_decision_required",
+            "result_invalid",
+            "result_unavailable",
+            "planner_failed",
+            "consent_declined",
+            "internal_error"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "details": { "type": "object" }
+      }
+    },
+    "childRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "profile",
+        "parentSessionId",
+        "status",
+        "createdAt",
+        "updatedAt",
+        "restoration"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "profile": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "parentSessionId": { "type": "string", "minLength": 1 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "starting",
+            "running",
+            "completed",
+            "failed",
+            "stopping",
+            "stopped",
+            "interrupted"
+          ]
+        },
+        "createdAt": { "type": "string", "minLength": 1 },
+        "updatedAt": { "type": "string", "minLength": 1 },
+        "restoration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eligible", "reason"],
+          "properties": {
+            "eligible": { "type": "boolean", "const": false },
+            "reason": { "type": "string", "minLength": 1 }
+          }
+        },
+        "outcome": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["observed", "uncertain"] },
+            "result": { "type": "string", "maxLength": 65536 },
+            "error": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["code", "message"],
+              "properties": {
+                "code": { "type": "string", "minLength": 1 },
+                "message": { "type": "string", "minLength": 1 },
+                "details": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "nativeRunEvents": {
+      "runUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "id", "parentSessionId", "transport", "sequence", "phase"],
+        "properties": {
+          "version": { "type": "integer", "const": 1 },
+          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "parentSessionId": { "type": "string", "minLength": 1 },
+          "transport": { "type": "string", "const": "pi-rpc" },
+          "sequence": { "type": "integer", "minimum": 1 },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "running",
+              "assistant",
+              "assistant_delta",
+              "tool_start",
+              "tool_update",
+              "tool_end",
+              "agent_end",
+              "steer_accepted",
+              "ui_confirmed"
+            ]
+          },
+          "progress": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "raw": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["transport", "data"],
+            "properties": {
+              "transport": { "type": "string", "const": "pi-rpc" },
+              "data": { "type": "object" }
+            }
+          }
+        }
+      },
+      "runTerminal": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "id",
+          "parentSessionId",
+          "transport",
+          "sequence",
+          "phase",
+          "status",
+          "capabilities"
+        ],
+        "properties": {
+          "version": { "type": "integer", "const": 1 },
+          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "parentSessionId": { "type": "string", "minLength": 1 },
+          "transport": { "type": "string", "const": "pi-rpc" },
+          "sequence": { "type": "integer", "minimum": 1 },
+          "phase": { "type": "string", "const": "terminal" },
+          "status": { "type": "string", "enum": ["completed", "failed", "stopped"] },
+          "result": { "type": "string", "maxLength": 65536 },
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string", "minLength": 1 },
+              "message": { "type": "string", "minLength": 1 },
+              "details": { "type": "object" }
+            }
+          },
+          "capabilities": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["referenceEvents"],
+            "properties": {
+              "referenceEvents": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "parentEventBusResults": {
+      "replySuccess": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "requestId", "method", "ok", "result"],
+        "properties": {
+          "version": { "type": "integer", "const": 1 },
+          "requestId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "method": {
+            "type": "string",
+            "enum": [
+              "ping",
+              "capabilities",
+              "spawn",
+              "getRecord",
+              "listAgents",
+              "abort",
+              "steer",
+              "resume",
+              "wait"
+            ]
+          },
+          "ok": { "type": "boolean", "const": true },
+          "result": { "type": "object" }
+        }
+      },
+      "replyError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "requestId", "method", "ok", "error"],
+        "properties": {
+          "version": { "type": "integer", "const": 1 },
+          "requestId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "method": { "type": "string" },
+          "ok": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string", "minLength": 1 },
+              "message": { "type": "string", "minLength": 1 },
+              "details": { "type": "object" }
+            }
+          }
+        }
+      },
+      "ping": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["contractVersion", "implementation"],
+        "properties": {
+          "contractVersion": { "type": "integer", "const": 1 },
+          "implementation": { "type": "string", "const": "@pixt/subagents" }
+        }
+      },
+      "capabilities": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["profiles"],
+        "properties": {
+          "profiles": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["operations", "overrides", "unsupported", "referenceEvents"],
+              "properties": {
+                "operations": { "type": "array", "items": { "type": "string" } },
+                "overrides": { "type": "array", "items": { "type": "string" } },
+                "unsupported": { "type": "object", "additionalProperties": { "type": "string" } },
+                "referenceEvents": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          }
+        }
+      },
+      "spawn": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "record"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "record": { "type": "object" }
+        }
+      },
+      "listAgents": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["records"],
+        "properties": {
+          "records": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "abort": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accepted", "record"],
+        "properties": {
+          "accepted": { "type": "boolean" },
+          "record": { "type": "object" }
+        }
+      },
+      "steer": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accepted"],
+        "properties": {
+          "accepted": { "type": "boolean" }
+        }
+      },
+      "resume": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "reason"],
+        "properties": {
+          "kind": { "type": "string", "const": "refused" },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      },
+      "wait": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["timedOut", "records"],
+        "properties": {
+          "timedOut": { "type": "boolean" },
+          "records": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
+    "workflowResults": {
+      "envelopeSuccess": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "action", "ok", "result"],
+        "properties": {
+          "version": { "type": "integer", "const": 1 },
+          "action": {
+            "type": "string",
+            "enum": ["launch", "status", "results", "stop", "continue", "recover"]
+          },
+          "ok": { "type": "boolean", "const": true },
+          "result": { "type": "object" }
+        }
+      },
+      "envelopeError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version", "action", "ok", "error"],
+        "properties": {
+          "version": { "type": "integer", "const": 1 },
+          "action": { "type": "string" },
+          "ok": { "type": "boolean", "const": false },
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string", "minLength": 1 },
+              "message": { "type": "string", "minLength": 1 },
+              "details": { "type": "object" }
+            }
+          }
+        }
+      },
+      "launch": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "scope", "planStatus", "state"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "scope": { "type": "string", "enum": ["project", "user"] },
+          "planStatus": { "type": "string", "enum": ["planning", "ready"] },
+          "state": {
+            "type": "string",
+            "enum": ["active", "interrupted", "completed", "failed", "stopping", "stopped"]
+          }
+        }
+      },
+      "status": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "scope", "origin", "state", "plan", "steps"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "scope": { "type": "string", "enum": ["project", "user"] },
+          "origin": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sessionId", "cwd"],
+            "properties": {
+              "sessionId": { "type": "string", "minLength": 1 },
+              "cwd": { "type": "string", "minLength": 1 }
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": ["active", "interrupted", "completed", "failed", "stopping", "stopped"]
+          },
+          "plan": { "type": "object" },
+          "definition": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "scope", "sha256"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "scope": { "type": "string", "enum": ["project", "user"] },
+              "sha256": { "type": "string", "minLength": 1 }
+            }
+          },
+          "effectiveSettings": { "type": "object" },
+          "notice": { "type": "string", "minLength": 1 },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "attemptId", "state", "attempts"],
+              "properties": {
+                "id": { "type": "string", "minLength": 1 },
+                "attemptId": { "type": "string", "minLength": 1 },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "waiting_for_capacity",
+                    "running",
+                    "succeeded_observed",
+                    "succeeded_attested",
+                    "failed_observed",
+                    "uncertain",
+                    "cancellation_requested",
+                    "cancelled_observed",
+                    "abandoned"
+                  ]
+                },
+                "provenance": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": { "type": "string", "enum": ["observed", "attested", "uncertain"] },
+                    "error": { "type": "object" }
+                  }
+                },
+                "attestation": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["actor", "attestedAt", "evidence"],
+                  "properties": {
+                    "actor": { "type": "string", "minLength": 1 },
+                    "attestedAt": { "type": "string", "minLength": 1 },
+                    "evidence": { "type": "string", "minLength": 1 }
+                  }
+                },
+                "attempts": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id", "state"],
+                    "properties": {
+                      "id": { "type": "string", "minLength": 1 },
+                      "state": {
+                        "type": "string",
+                        "enum": [
+                          "pending",
+                          "waiting_for_capacity",
+                          "running",
+                          "succeeded_observed",
+                          "succeeded_attested",
+                          "failed_observed",
+                          "uncertain",
+                          "cancellation_requested",
+                          "cancelled_observed",
+                          "abandoned"
+                        ]
+                      },
+                      "attestation": { "type": "object" },
+                      "error": { "type": "object" }
+                    }
+                  }
+                },
+                "effectiveSettings": { "type": "object" }
+              }
+            }
+          }
+        }
+      },
+      "results": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["stepId", "attemptId", "provenance", "result"],
+                  "properties": {
+                    "stepId": { "type": "string", "minLength": 1 },
+                    "attemptId": { "type": "string", "minLength": 1 },
+                    "provenance": {
+                      "type": "string",
+                      "enum": ["observed", "attested", "uncertain"]
+                    },
+                    "result": {},
+                    "error": { "type": "object" }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["stepId", "attemptId", "unavailable"],
+                  "properties": {
+                    "stepId": { "type": "string", "minLength": 1 },
+                    "attemptId": { "type": "string", "minLength": 1 },
+                    "unavailable": { "type": "boolean", "const": true },
+                    "provenance": { "type": "string", "enum": ["observed", "uncertain"] },
+                    "error": { "type": "object" }
+                  }
+                }
+              ]
+            }
+          },
+          "nextCursor": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
   }
 }
